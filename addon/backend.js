@@ -1,8 +1,18 @@
-/* Local macOS adapter for the official Baidu personal CLI. */
+/* Local desktop adapter for the official Baidu personal CLI. */
+// Fingerprints verified against the executables and checksums in Baidu's 3.9.0 archives.
+const BDPAN_WINDOWS_X64 = {label:"Windows x64", size:18136064,
+    sha256:"508d05417f29cea545846ac02ef32cbed288d5304a394c43c15b2150265235ae"};
+const BDPAN_MAC_BUILDS = {
+    x86_64: {label:"macOS Intel", cpu:0x01000007, size:17996720,
+        sha256:"470092e8eeae2cf232348c28b2e4da043510d7134fa41b6fdf521ab6d0917a8f"},
+    aarch64: {label:"macOS Apple Silicon (ARM64)", cpu:0x0100000c, size:17002002,
+        sha256:"fb590b99c5eee7223cc035883ebb9e8d1dab77fc827cdd5e7d25f67efaffc1dc"}
+};
 globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
     constructor() {
-        this.binaryDigest = "470092e8eeae2cf232348c28b2e4da043510d7134fa41b6fdf521ab6d0917a8f";
-        this.binarySize = 17996720;
+        const cpu = Services.appinfo.XPCOMABI.split("-")[0];
+        this.cliBuild = Zotero.isMac ? BDPAN_MAC_BUILDS[cpu === "arm64" ? "aarch64" : cpu] :
+            Zotero.isWin && cpu === "x86_64" ? BDPAN_WINDOWS_X64 : null;
         this.cli = null;
         this.proc = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs").Subprocess;
     }
@@ -35,7 +45,27 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
         }
     }
 
+    get winFiles() {
+        if (!this._winFiles) this._winFiles = new BaiduArchiveWindowsFiles();
+        return this._winFiles;
+    }
+
+    close() {
+        this._winFiles?.close();
+        this._winFiles = null;
+    }
+
+    safeWindowsPath(base, path) {
+        try { return this.winFiles.underBase(base, path); }
+        catch (_) { return null; }
+    }
+
+    removeHeldWindows(path, identity, hash, canCommit) {
+        return this.winFiles.removeHeld(path, identity, hash, canCommit);
+    }
+
     canonicalPath(path) {
+        if (Zotero.isWin) return this.winFiles.canonical(path);
         const file = Zotero.File.pathToFile(path);
         file.normalize();
         return file.path;
@@ -47,6 +77,7 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
 
     async fileIdentity(path) {
         if (!(await this.stat(path))) return null;
+        if (Zotero.isWin) return this.winFiles.identity(path);
         const { code, stdout } = await this.run("/usr/bin/stat", [
             "-L", "-f", "%d:%i:%l:%b:%z:%c:%m", path
         ]);
@@ -66,6 +97,7 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
     }
 
     async isOpen(path) {
+        if (Zotero.isWin) return this.winFiles.isOpen(path);
         // macOS kills the protected lsof executable when launched by this Zotero
         // build. libproc can query the same vnode from the existing app process.
         const { ctypes: c } = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");
@@ -138,26 +170,34 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
     }
 
     cliError(reason) {
+        const name = this.cliBuild?.label;
         const messages = {
-            missing: "未找到百度官方工具。请安装 bdpan 3.9.0 的 macOS Intel 版，然后重新检查。",
-            unverified: "百度工具与本版支持的官方文件不一致。请选择原版 bdpan 3.9.0 的 macOS Intel 可执行文件。",
-            architecture: "所选百度工具为 ARM64 版。此插件需要 bdpan 3.9.0 的 macOS Intel 版。",
-            platform: "此版本支持 Intel 架构的 macOS Zotero。"
+            missing: `未找到百度官方工具。请安装 bdpan 3.9.0 的 ${name} 版，然后重新检查。`,
+            unverified: `百度工具未通过校验。请选择官方 bdpan 3.9.0 的 ${name} 可执行文件。`,
+            architecture: `所选工具与当前 Zotero 的架构不符。请选择 ${name} 版 bdpan 3.9.0。`,
+            platform: "此版本支持 Windows x64 和 macOS（Intel 或 Apple Silicon）版 Zotero。"
         };
         return Object.assign(new Error(messages[reason]), {code:"BAIDU_CLI_REQUIRED", reason});
     }
 
     checkCLIPlatform() {
-        if (!Zotero.isMac || !Services.appinfo.XPCOMABI.startsWith("x86_64-")) throw this.cliError("platform");
+        if (!this.cliBuild) throw this.cliError("platform");
     }
 
     getCLICandidates() {
         const home = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
-        return [
-            Services.prefs.getStringPref("extensions.baidu-archive.cliPath", ""),
-            PathUtils.join(home, ".local", "bin", "bdpan"),
-            "/usr/local/bin/bdpan"
-        ].filter(path => path.startsWith("/"));
+        const selected = Services.prefs.getStringPref("extensions.baidu-archive.cliPath", "");
+        if (Zotero.isWin) {
+            const local = Services.dirsvc.get("LocalAppData", Components.interfaces.nsIFile).path;
+            return [selected, PathUtils.join(local, "bdpan", "bdpan.exe"),
+                PathUtils.join(home, ".local", "bin", "bdpan.exe")].filter(path => this.absoluteCLIPath(path));
+        }
+        return [selected, PathUtils.join(home, ".local", "bin", "bdpan"), "/usr/local/bin/bdpan"]
+            .filter(path => this.absoluteCLIPath(path));
+    }
+
+    absoluteCLIPath(path) {
+        return typeof path === "string" && (Zotero.isWin ? !!windowsLocalPath(path) : path.startsWith("/"));
     }
 
     async inspectCLI(path) {
@@ -165,11 +205,23 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
             const info = await this.stat(path);
             if (!info) return "missing";
             if (info.type !== "regular") return "unverified";
-            if (info.size === this.binarySize && await this.sha256(path) === this.binaryDigest) return "verified";
-            // Thin, little-endian Mach-O 64-bit header and CPU_TYPE_ARM64.
+            if (info.size === this.cliBuild.size && await this.sha256(path) === this.cliBuild.sha256) return "verified";
+            if (Zotero.isWin) {
+                const bytes = await IOUtils.read(path, {maxBytes:4096});
+                if (bytes.length < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return "unverified";
+                const pe = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                const offset = pe.getUint32(0x3c, true);
+                if (offset <= bytes.length - 6 && pe.getUint32(offset, true) === 0x00004550
+                        && pe.getUint16(offset + 4, true) !== 0x8664) return "architecture";
+                return "unverified";
+            }
+            // Report a known architecture mismatch separately from a damaged or different build.
             const bytes = await IOUtils.read(path, {maxBytes:8});
-            if (bytes.length === 8 && [0xcf,0xfa,0xed,0xfe,0x0c,0,0,1].every((byte,i) => bytes[i] === byte)) {
-                return "architecture";
+            if (bytes.length === 8) {
+                const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                const cpu = header.getUint32(4, true);
+                if (header.getUint32(0, true) === 0xfeedfacf && cpu !== this.cliBuild.cpu
+                        && Object.values(BDPAN_MAC_BUILDS).some(build => build.cpu === cpu)) return "architecture";
             }
         } catch (_) { /* Unreadable or replaced before verification. */ }
         return "unverified";
@@ -177,7 +229,7 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
 
     async setCLIPath(path) {
         this.checkCLIPlatform();
-        if (typeof path !== "string" || !path.startsWith("/")) throw this.cliError("unverified");
+        if (!this.absoluteCLIPath(path)) throw this.cliError("unverified");
         const reason = await this.inspectCLI(path);
         if (reason !== "verified") throw this.cliError(reason);
         Services.prefs.setStringPref("extensions.baidu-archive.cliPath", path);
@@ -186,7 +238,8 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
     async prepareCLI() {
         this.checkCLIPlatform();
         const folder = PathUtils.join(PathUtils.profileDir, "baidu-archive-runtime");
-        const target = PathUtils.join(folder, "bdpan-3.9.0-" + this.binaryDigest.slice(0, 12));
+        const target = PathUtils.join(folder, "bdpan-3.9.0-" + this.cliBuild.sha256.slice(0, 12) + (Zotero.isWin ? ".exe" : ""));
+        if (Zotero.isWin && !this.safeWindowsPath(PathUtils.profileDir, target)) throw this.cliError("unverified");
         // Earlier builds populated this private cache from the XPI. A verified
         // copy can be reused without redistributing the vendor executable.
         if (await IOUtils.exists(folder) && Zotero.File.pathToFile(folder).isSymlink()) {
@@ -196,8 +249,8 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
         if (cached && (cached.type !== "regular" || Zotero.File.pathToFile(target).isSymlink())) {
             throw this.cliError("unverified");
         }
-        if (cached && cached.size === this.binarySize && await this.sha256(target) === this.binaryDigest) {
-            if (Number.isInteger(cached.permissions) && !(cached.permissions & 0o100)) await IOUtils.setPermissions(target,0o700);
+        if (cached && cached.size === this.cliBuild.size && await this.sha256(target) === this.cliBuild.sha256) {
+            if (!Zotero.isWin && Number.isInteger(cached.permissions) && !(cached.permissions & 0o100)) await IOUtils.setPermissions(target,0o700);
             return target;
         }
         let reason = cached ? "unverified" : "missing";
@@ -213,10 +266,10 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
             const scratch = PathUtils.join(folder, "runtime-" + Services.uuid.generateUUID().toString() + ".tmp");
             try {
                 await IOUtils.copy(source, scratch, {noOverwrite:true});
-                if (Zotero.File.pathToFile(scratch).isSymlink() || await this.sha256(scratch) !== this.binaryDigest) {
+                if (Zotero.File.pathToFile(scratch).isSymlink() || await this.sha256(scratch) !== this.cliBuild.sha256) {
                     throw this.cliError("unverified");
                 }
-                await IOUtils.setPermissions(scratch, 0o700);
+                if (!Zotero.isWin) await IOUtils.setPermissions(scratch, 0o700);
                 await IOUtils.move(scratch, target);
                 return target;
             } finally {
@@ -347,3 +400,208 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
         }
     }
 };
+
+// Win32 extended prefixes are added only after validating a plain drive path.
+// DOS devices, alternate data streams and names changed by Win32 normalization
+// could otherwise refer to a different object than the attachment selected.
+function windowsLocalPath(input) {
+    if (typeof input !== "string") return null;
+    let path = input.replace(/\//g,"\\");
+    if (!/^[A-Za-z]:\\/.test(path)) return null;
+    if (path.length > 3 && path.endsWith("\\")) path = path.slice(0,-1);
+    const components = path.slice(3).split("\\");
+    if (path.length > 3 && components.some(part => !part || /[<>:"|?*\x00-\x1f]|[. ]$/.test(part)
+        || /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i.test(part))) return null;
+    return path[0].toUpperCase() + path.slice(1);
+}
+
+class BaiduArchiveWindowsFiles {
+    constructor() {
+        const {ctypes:c} = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");
+        this.c = c;
+        const lib = this.lib = c.open("kernel32.dll");
+        const ptr = c.voidptr_t, wide = c.char16_t.ptr, DWORD = c.uint32_t, BOOL = c.int32_t;
+        const bind = (name, result, ...args) => lib.declare(name, c.winapi_abi, result, ...args);
+        try {
+            this.create = bind("CreateFileW",ptr,wide,DWORD,DWORD,ptr,DWORD,DWORD,ptr);
+            this.closeHandle = bind("CloseHandle",BOOL,ptr);
+            this.fileAttrs = bind("GetFileAttributesW",DWORD,wide);
+            this.driveType = bind("GetDriveTypeW",DWORD,wide);
+            this.volumeInfo = bind("GetVolumeInformationW",BOOL,wide,wide,DWORD,ptr,ptr,ptr,wide,DWORD);
+            this.getFinalName = bind("GetFinalPathNameByHandleW",DWORD,ptr,wide,DWORD,DWORD);
+            this.getInfo = bind("GetFileInformationByHandle",BOOL,ptr,ptr);
+            this.getExtendedInfo = bind("GetFileInformationByHandleEx",BOOL,ptr,c.int32_t,ptr,DWORD);
+            this.readFile = bind("ReadFile",BOOL,ptr,ptr,DWORD,DWORD.ptr,ptr);
+            this.setInfo = bind("SetFileInformationByHandle",BOOL,ptr,c.int32_t,ptr,DWORD);
+            this.StandardInfo = c.StructType("FILE_STANDARD_INFO",[
+                {allocation:c.int64_t},{length:c.int64_t},{links:DWORD},{pending:c.uint8_t},{directory:c.uint8_t}
+            ]);
+        } catch (error) {
+            lib.close();
+            throw error;
+        }
+    }
+
+    close() { this.lib.close(); }
+
+    unsafe() { return new Error("无法确认附件属于安全的本地 NTFS 路径。"); }
+
+    checkVolume(root) {
+        const fs = this.c.char16_t.array(32)();
+        if (this.driveType(root) !== 3 || !this.volumeInfo(root,null,0,null,null,null,fs,fs.length)
+            || fs.readString() !== "NTFS") throw this.unsafe();
+    }
+
+    attributes(path) {
+        const bits = this.fileAttrs("\\\\?\\" + path);
+        if (bits !== 0xffffffff) return bits;
+        const error = this.c.winLastError;
+        if (error === 2 || error === 3) return null;
+        throw this.unsafe();
+    }
+
+    checkAttributes(bits) {
+        // REPARSE_POINT, OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS
+        if (bits & (0x400 | 0x1000 | 0x40000 | 0x400000)) throw this.unsafe();
+    }
+
+    open(path, exclusive = false) {
+        // OPEN_EXISTING, OPEN_REPARSE_POINT and BACKUP_SEMANTICS (directories).
+        // Exclusive data + delete access conflicts with existing readers/writers.
+        const h = this.create("\\\\?\\" + path,exclusive ? 0x80010000 : 0x80,exclusive ? 0 : 7,
+            null,3,0x02200000,null);
+        const error = this.c.winLastError;
+        if (this.c.cast(h,this.c.intptr_t).value.toString() !== "-1") return h;
+        if (exclusive && [5,32,33,1224].includes(error)) return null;
+        throw this.unsafe();
+    }
+
+    finalPath(h, requested) {
+        const c = this.c;
+        const size = this.getFinalName(h,null,0,0);
+        if (!size || size > 32768) throw this.unsafe();
+        const buf = c.char16_t.array(size)();
+        const used = this.getFinalName(h,buf,size,0);
+        if (!used || used >= size) throw this.unsafe();
+        const dosPath = buf.readString();
+        const final = dosPath.startsWith("\\\\?\\") && windowsLocalPath(dosPath.slice(4));
+        if (!final || final.toUpperCase() !== requested.toUpperCase()) throw this.unsafe();
+        return final;
+    }
+
+    canonical(input, requireDirectory = false) {
+        const path = windowsLocalPath(input);
+        if (!path) throw this.unsafe();
+        const root = path.slice(0,3);
+        this.checkVolume(root);
+        const parts = path.length > 3 ? path.slice(3).split("\\") : [];
+        let current = root, existing = null, i = 0;
+        for (;;) {
+            const bits = this.attributes(current);
+            if (bits === null) {
+                if (requireDirectory || !existing) throw this.unsafe();
+                break;
+            }
+            this.checkAttributes(bits);
+            if ((i < parts.length || requireDirectory) && !(bits & 0x10)) throw this.unsafe();
+            existing = current;
+            if (i === parts.length) break;
+            current += (current.endsWith("\\") ? "" : "\\") + parts[i++];
+        }
+        const handle = this.open(existing);
+        try {
+            const final = this.finalPath(handle,existing);
+            const flags = this.handleInfo(handle)[0];
+            this.checkAttributes(flags);
+            if ((existing !== path || requireDirectory) && !(flags & 0x10)) throw this.unsafe();
+            return final + path.slice(existing.length);
+        } finally { this.closeHandle(handle); }
+    }
+
+    underBase(base, path) {
+        const root = this.canonical(base,true);
+        const actual = this.canonical(path);
+        // Compare final native casing exactly; NTFS can enable case-sensitive
+        // directories. Never mistake a similarly named sibling for the root.
+        const prefix = root.endsWith("\\") ? root : root + "\\";
+        return actual === root || actual.startsWith(prefix) ? actual : null;
+    }
+
+    handleInfo(h) {
+        // BY_HANDLE_FILE_INFORMATION is 13 DWORDs, including three FILETIMEs.
+        const words = this.c.uint32_t.array(13)();
+        if (!this.getInfo(h,words)) throw this.unsafe();
+        return words;
+    }
+
+    readIdentity(h) {
+        const words = this.handleInfo(h);
+        this.checkAttributes(words[0]);
+        const file = this.StandardInfo();
+        if (!this.getExtendedInfo(h,1,file.address(),this.StandardInfo.size) || file.directory || file.pending
+                || (words[0] & 0x10) || !file.links || file.links !== words[10]
+                || !(words[11] || words[12])) throw this.unsafe();
+        const size = Number(file.length.toString()), alloc = Number(file.allocation.toString());
+        if (!Number.isSafeInteger(size) || !Number.isSafeInteger(alloc) || size < 0 || alloc < 0) throw this.unsafe();
+        return {key:[words[7],words[11],words[12]].join(":"), nlink:file.links, size,
+            allocatedBytes:words[0] & (0x200 | 0x800) ? 0 : alloc,
+            mtime:words[6] + ":" + words[5], ctime:words[2] + ":" + words[1]};
+    }
+
+    identity(path) {
+        const actual = this.canonical(path);
+        const h = this.open(actual);
+        try {
+            this.finalPath(h,actual);
+            return this.readIdentity(h);
+        } finally { this.closeHandle(h); }
+    }
+
+    isOpen(path) {
+        try {
+            const actual = this.canonical(path), h = this.open(actual,true);
+            if (!h) return true;
+            try {
+                this.finalPath(h,actual);
+                return this.readIdentity(h).nlink !== 1;
+            } finally { this.closeHandle(h); }
+        } catch (_) { return true; }
+    }
+
+    async digestHandle(h, size) {
+        const {classes,interfaces} = Components;
+        const hash = classes["@mozilla.org/security/hash;1"].createInstance(interfaces.nsICryptoHash);
+        hash.init(hash.SHA256);
+        const data = new Uint8Array(1024 * 1024), read = this.c.uint32_t();
+        let total = 0;
+        for (;;) {
+            if (!this.readFile(h,data,data.length,read.address(),null)) throw this.unsafe();
+            const count = read.value;
+            if (!count) break;
+            if (count > data.length || (total += count) > size) throw this.unsafe();
+            hash.update(data,count);
+            if (total % (8 * data.length) === 0) await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
+        }
+        if (total !== size) throw this.unsafe();
+        return Array.from(hash.finish(false), ch => ch.charCodeAt(0).toString(16).padStart(2,"0")).join("");
+    }
+
+    async removeHeld(path, expected, hash, canCommit = () => true) {
+        if (!/\\\.zotero-baidu-hold-[a-z0-9]{24}$/i.test(path) || expected?.nlink !== 1 || !/^[a-f0-9]{64}$/.test(hash)) return false;
+        try {
+            const actual = this.canonical(path), h = this.open(actual,true);
+            if (!h) return false;
+            try {
+                if (this.finalPath(h,actual) !== actual) return false;
+                const current = this.readIdentity(h);
+                if (current.key !== expected.key || current.nlink !== 1 || current.size !== expected.size
+                        || current.mtime !== expected.mtime || await this.digestHandle(h,current.size) !== hash) return false;
+                if (!canCommit() || this.readIdentity(h).nlink !== 1) return false;
+                // FileDispositionInfo (4) sets deletion on this same exclusive
+                // handle. Closing it commits the unlink without resolving a path.
+                const flag = this.c.uint8_t(1);
+                return !!this.setInfo(h,4,flag.address(),this.c.uint8_t.size);
+            } finally { this.closeHandle(h); }
+        } catch (_) { return false; }
+    }
+}

@@ -41,7 +41,8 @@ async function fixture() {
     File:{pathToFile:p=>({exists:()=>sync.existsSync(p),isSymlink:()=>sync.lstatSync(p).isSymbolicLink()})},
     DB:{queryAsync:async sql=>sql.includes('FROM collections c')?tree:sql.includes('FROM collectionItems ci')?assignments:rows,
         valueQueryAsync:async()=>assignments.length,executeTransaction:async(fn)=>fn()},
-    Reader:{_readers:readers}, Items:{getAsync:async ids=>ids.map(id=>items.get(id))}};
+    Reader:{_readers:readers}, Items:{getAsync:async ids=>Array.isArray(ids)?ids.map(id=>items.get(id)):items.get(ids),
+        getByLibraryAndKeyAsync:async (lib,key)=>[...items.values()].find(item=>item.libraryID===lib && item.key===key)}};
     async function item(id,name,collections,owner=id,trashed=0) {
         const src=path.join(base,name);
         if(!sync.existsSync(src)) await fs.writeFile(src,Buffer.from('%PDF '+name));
@@ -576,4 +577,203 @@ test('missing local CLI pauses a collection after one attempt and preserves both
     assert.equal(result.archived,0); assert.equal(result.errors.length,1); assert.equal(attempts,1);
     assert.equal(await fs.readFile(a.getFilePath(),'utf8'),'%PDF alpha.pdf');
     assert.equal(await fs.readFile(b.getFilePath(),'utf8'),'%PDF beta.pdf');
+});
+
+test('clean relative-root migration keeps matching local copies and prior restore history, never trusts dates or old shared permissions', async t => {
+    const x = await fixture(); t.after(x.cleanup);
+    const cloud = await x.item(701, 'cloud.pdf', [1]);
+    const copied = await x.item(702, 'copied.pdf', [1]);
+    const restored = await x.item(703, 'restored.pdf', [1]);
+    const conflict = await x.item(704, 'conflict.pdf', [1]);
+    const archive = await x.core.archiveCollection(x.col);
+    assert.equal(archive.archived, 4);
+    assert.equal(await x.core.ensureLocal(restored), true);
+    const backupOnly = await x.item(705, 'backed.pdf', [1]);
+    await x.core.backupItem(backupOnly);
+    const destination = path.join(x.dir, 'new-root');
+    await fs.mkdir(destination);
+    const itemList = [cloud,copied,restored,conflict,backupOnly];
+    const location = item => path.join(destination,item.attachmentPath.slice(12));
+    for (const item of [copied,restored]) {
+        await fs.writeFile(location(item),x.remote.get(x.core._record(item).remotePath));
+        await fs.utimes(location(item),new Date(86400000),new Date(86400000));
+    }
+    const occupant = Buffer.alloc(x.core._record(conflict).size, 33);
+    await fs.writeFile(location(conflict),occupant);
+    for (const item of itemList) item.getFilePath = () => location(item);
+    const old = x.core.state.entries[x.core._ref(cloud)];
+    delete old.basePath; delete old.relativePath; // genuine legacy relative source
+    x.core.state.permissions[x.core._ref(copied)]={path:'old',hash:'old',edges:[]};
+    await x.core._save(); await x.core.close();
+    x.env.Zotero.Prefs.get = () => destination;
+    const migrated = new BaiduArchiveCore(x.env);
+    await migrated.init();
+    assert.equal(migrated._record(cloud).slot,path.join(await fs.realpath(destination),'cloud.pdf'));
+    assert.equal(migrated._record(copied).archived,false);
+    assert.equal(migrated._record(copied).wasArchived,true);
+    assert.equal(migrated._record(restored).slot,path.join(await fs.realpath(destination),'restored.pdf'));
+    assert.equal(migrated._record(backupOnly).archived,false);
+    assert.equal(migrated.state.permissions[migrated._ref(copied)],undefined);
+    assert.deepEqual(await fs.readFile(location(conflict)),occupant);
+    const next = await migrated.reconcileMigration();
+    assert.equal(next.updated,0);
+    assert.deepEqual(next.conflicts,[migrated._ref(conflict)]);
+    assert.equal((await migrated.collectionDetails(x.col)).files.find(f=>f.fileName==='cloud.pdf').status,'cloud');
+    assert.equal((await migrated.archiveCollection(x.col,undefined,{restoredOnly:true})).archived,2);
+    assert.equal(await migrated.ensureLocal(cloud),true);
+    assert.deepEqual(await fs.readFile(location(cloud)),x.remote.get(migrated._record(cloud).remotePath));
+    assert.deepEqual(await fs.readFile(location(conflict)),occupant);
+});
+
+test('legacy absolute Windows source migrates into macOS using the supplied old root; no foreign path is probed', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const a=await x.item(711,'from-windows.pdf',[1]);
+    await x.core.archiveCollection(x.col);
+    const k=x.core._ref(a),record=x.core.state.entries[k];
+    const oldRoot='E:\\Archive';
+    record.source=record.slot=oldRoot+'\\from-windows.pdf';
+    delete record.basePath; delete record.relativePath; delete x.core.state.basePath;
+    a.attachmentPath=record.source;
+    a.getFilePath=()=>{assert.ok(!a.attachmentPath.startsWith('E:'));return a.attachmentPath;};
+    let saves=0;
+    a.saveTx=async()=>{saves++;};
+    const safeExists=x.env.IOUtils.exists;
+    x.env.IOUtils.exists=p=>{assert.ok(!String(p).startsWith('E:'));return safeExists(p);};
+    await x.core._save();
+    const noGuess=await x.core.reconcileMigration();
+    assert.deepEqual(noGuess.unresolved,[k]); assert.equal(saves,0);
+    const fixed=await x.core.reconcileMigration(oldRoot);
+    assert.equal(fixed.relinked,1);assert.equal(saves,1);assert.equal(a.key,'KEY711');
+    assert.equal(record.relativePath,'from-windows.pdf');
+    assert.equal(await x.core.ensureLocal(a),true);
+    assert.deepEqual(await fs.readFile(a.getFilePath()),x.remote.get(record.remotePath));
+});
+
+test('migration never rebinds a user-relinked attachment, loses a reachable local original or follows a symlink', async t=>{
+    const x=await fixture();t.after(x.cleanup);
+    const a=await x.item(721,'held.pdf',[1]);a.attachmentPath=a.getFilePath();
+    const b=await x.item(722,'other.pdf',[1]);
+    const c=await x.item(723,'outside-target.pdf',[1]);
+    await x.core.archiveCollection(x.col);
+    await x.core.ensureLocal(a);
+    const dest=path.join(x.dir,'moved');await fs.mkdir(dest);
+    x.env.Zotero.Prefs.get=()=>dest;
+    const foreign=path.join(x.dir,'different.pdf');await fs.writeFile(foreign,'unrelated');
+    await fs.symlink(foreign,path.join(dest,'outside-target.pdf'));
+    b.attachmentPath='attachments:different.pdf';b.getFilePath=()=>path.join(dest,'different.pdf');
+    const report=await x.core.reconcileMigration(x.base);
+    assert.equal(report.relinked,0);
+    assert.deepEqual(new Set(report.unresolved),new Set([a,b,c].map(i=>x.core._ref(i))));
+    assert.equal(await fs.readFile(foreign,'utf8'),'unrelated');
+    assert.equal(await fs.readFile(a.getFilePath(),'utf8'),'%PDF held.pdf');
+});
+
+test('portable paths treat UNC only as historical metadata; local Windows drive paths reject aliases, ADS and traversal', async()=>{
+    const z={isWin:true,Profile:{dir:'D:\\profile'},Prefs:{get:()=>'D:\\Papers'},
+        Attachments:{resolveRelativePath:s=>'D:\\Papers\\'+s.slice(12).replaceAll('/','\\')}};
+    const checked=[];
+    const core=new BaiduArchiveCore({Zotero:z,PathUtils:{join:path.win32.join},backend:{
+      safeWindowsPath:async(base,file)=>{checked.push(file);return file.includes('junction')?null:file;}
+    }});
+    assert.equal(core.relativePDFPath('e:\\Archive','E:/Archive/2022/paper.pdf'),'2022/paper.pdf');
+    assert.equal(core.relativePDFPath('C:\\Archive','C:\\ARCHIVE\\other.pdf'),null);
+    assert.equal(core.relativePDFPath('C:\\Archive','C:\\Archive-old\\other.pdf'),null);
+    assert.equal(core.relativePDFPath('\\\\server\\share\\PDF','\\\\SERVER\\share\\PDF\\old\\a.pdf'),'old/a.pdf');
+    assert.equal(core.relativePDFPath('/data/PDF','/data/PDF/old/a.pdf'),'old/a.pdf');
+    assert.equal(core.resolveStoredPath('attachments:papers/x.pdf'),'D:\\Papers\\papers\\x.pdf');
+    assert.equal(await core.safeDestination('papers/x.pdf'),'D:\\Papers\\papers\\x.pdf');
+    for(const unsafe of ['../out.pdf','/etc/a.pdf','d:/other.pdf','folder\\bad.pdf','junction/x.pdf','CON.pdf','a:b.pdf','bad./a.pdf']) {
+        assert.equal(await core.safeDestination(unsafe),null,unsafe);
+    }
+    for(const foreign of ['C:drive-relative.pdf','/Users/Else/x.pdf','\\\\server\\share\\a.pdf','\\\\?\\C:\\Papers\\a.pdf']) {
+        assert.equal(core.resolveStoredPath(foreign),null);
+    }
+    assert.ok(checked.every(s=>s.startsWith('D:\\Papers')));
+});
+
+test('post-save notification fires only after a durable ledger write',async t=>{
+    const x=await fixture();t.after(x.cleanup);await x.core.init();
+    let seen=0;x.core.onLedgerSaved=()=>seen++;
+    await x.core._save();assert.equal(seen,1);
+    x.env.IOUtils.writeJSON=async()=>{throw new Error('fixture write failure');};
+    await assert.rejects(x.core._save(),/fixture write failure/);assert.equal(seen,1);
+});
+
+test('Windows flow migrates an old Mac absolute key, restores it, then releases only through a verified exclusive handle', async t=>{
+    const x=await fixture();t.after(x.cleanup);
+    const a=await x.item(731,'paper.pdf',[1]);
+    a.attachmentPath=a.getFilePath();
+    await x.core.archiveCollection(x.col);
+    const entry=x.core._record(a);
+    const original=Buffer.from(x.remote.get(entry.remotePath));
+    const oldRoot='/Users/old/Papers';
+    entry.basePath=oldRoot;
+    entry.source=entry.slot=oldRoot+'/paper.pdf';
+    a.attachmentPath=entry.source;
+    await x.core._save();await x.core.close();
+    const windows=path.win32,base='D:\\Papers',profile='D:\\Profile';
+    const translate=p=>{
+        for(const [native,actual] of [[base,x.base],[profile,x.profile]]){
+            if(p===native)return actual;
+            if(p.startsWith(native+'\\'))return path.join(actual,...p.slice(native.length+1).split('\\'));
+        }
+        throw Error('Unexpected foreign or unsafe filesystem access: '+p);
+    };
+    const io=x.env.IOUtils,b=x.backend;
+    const winIO={exists:p=>io.exists(translate(p)),makeDirectory:p=>io.makeDirectory(translate(p)),
+        readJSON:p=>io.readJSON(translate(p)),writeJSON:(p,v)=>io.writeJSON(translate(p),v),
+        getChildren:async p=>(await io.getChildren(translate(p))).map(v=>windows.join(p,path.basename(v))),
+        copy:(p,q,o)=>io.copy(translate(p),translate(q),o),move:(p,q,o)=>io.move(translate(p),translate(q),o),
+        remove:(p,o)=>{assert.doesNotMatch(p,/\\\.zotero-baidu-hold-/);return io.remove(translate(p),o);}};
+    let allow=true,calls=0;
+    const back={...b,canonicalPath(){throw Error('must check the drive through the Windows adapter');},
+        stat:p=>b.stat(translate(p)),fileIdentity:p=>b.fileIdentity(translate(p)),freeSpace:p=>b.freeSpace(translate(p)),
+        sha256:p=>b.sha256(translate(p)),upload:(p,k)=>b.upload(translate(p),k),download:(k,p)=>b.download(k,translate(p)),
+        safeWindowsPath:(r,p)=>r===base && (p===base || p.startsWith(base+'\\')) ? p:null,
+        removeHeldWindows:async(p,identity,expectedDigest)=>{
+            calls++;assert.match(p,/\\\.zotero-baidu-hold-/);
+            const actual=await b.fileIdentity(translate(p));assert.equal(actual.key,identity.key);
+            assert.equal(await b.sha256(translate(p)),expectedDigest);
+            if(!allow)return false;
+            await fs.unlink(translate(p));return true;
+        }};
+    const z={...x.env.Zotero,isWin:true,Profile:{dir:profile},Prefs:{get:()=>base}};
+    a.getFilePath=()=>{
+        if(a.attachmentPath.startsWith('/'))throw Error('Zotero must not probe a foreign source');
+        return a.attachmentPath.startsWith('attachments:')?windows.join(base,a.attachmentPath.slice(12)):a.attachmentPath;
+    };
+    let nativeSaves=0;
+    a.saveTx=async()=>{nativeSaves++;};
+    const core=new BaiduArchiveCore({Zotero:z,IOUtils:winIO,PathUtils:{join:windows.join,parent:windows.dirname,filename:windows.basename},backend:back});
+    await core.init();
+    assert.equal(a.attachmentPath,windows.join(base,'paper.pdf'));
+    assert.equal(nativeSaves,1);
+    assert.equal((await core.collectionDetails(x.col)).files[0].status,'cloud');
+    assert.equal(await core.ensureLocal(a),true);
+    assert.deepEqual(await fs.readFile(translate(a.getFilePath())),original);
+    allow=false;
+    const busy=await core.archiveCollection(x.col,undefined,{restoredOnly:true});
+    assert.equal(busy.skipped,1);assert.equal(busy.archived,0);assert.deepEqual(busy.errors,[]);
+    assert.deepEqual(await fs.readFile(translate(a.getFilePath())),original);
+    allow=true;
+    const archived=await core.archiveCollection(x.col,undefined,{restoredOnly:true});
+    assert.equal(archived.archived,1);assert.equal(calls,2);assert.deepEqual(archived.errors,[]);
+    assert.equal(await winIO.exists(a.getFilePath()),false);
+    assert.equal(await core.ensureLocal(a),true);
+    assert.deepEqual(await fs.readFile(translate(a.getFilePath())),original);
+});
+
+test('retry after a failed migration ledger write persists the already reconciled state',async t=>{
+    const x=await fixture();t.after(x.cleanup);
+    const a=await x.item(741,'retry.pdf',[1]);await x.core.archiveCollection(x.col);
+    const old=x.core.state.entries[x.core._ref(a)];delete old.basePath;delete old.relativePath;
+    await x.core._save();
+    const real=x.env.IOUtils.writeJSON;
+    x.env.IOUtils.writeJSON=async()=>{throw Error('simulated atomic publication failure');};
+    await assert.rejects(x.core.reconcileMigration(),/simulated atomic publication failure/);
+    assert.equal((await x.env.IOUtils.readJSON(x.core.ledger)).entries[x.core._ref(a)].relativePath,undefined);
+    x.env.IOUtils.writeJSON=real;
+    await x.core.reconcileMigration();
+    assert.equal((await x.env.IOUtils.readJSON(x.core.ledger)).entries[x.core._ref(a)].relativePath,'retry.pdf');
+    assert.equal(await x.core.ensureLocal(a),true);
 });

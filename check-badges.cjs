@@ -11,7 +11,7 @@ test('legacy inference, current file presence, persistent finish and selective r
     const rows = [{ckey:'OLD', akey:'A', source:'attachments:a.pdf'},
                   {ckey:'OLD', akey:'B', source:'attachments:b.pdf'}];
     const files = new Map([['/library/b.pdf', true]]);
-    const core = {folder:'/profile', _hasMapping:()=>true, state:{entries:{'1/A':{archived:true,sha256:'a'.repeat(64),
+    const core = {folder:'/profile', displayPath:p=>'/library/'+p.slice(12), _hasMapping:()=>true, state:{entries:{'1/A':{archived:true,sha256:'a'.repeat(64),
         size:20_000_000,source:rows[0].source,slot:'/library/a.pdf'}}}};
     const env = {core, formatSize, PathUtils:path, IOUtils:{
         exists: p => Promise.resolve(files.has(p)),
@@ -61,7 +61,7 @@ test('legacy restored-only, mixed or ambiguous prior rollback: count only actual
     const entries=Object.fromEntries(rows.map(r=>['1/'+r.akey,{source:r.source,archived:r.akey!=='A',sha256:r.akey.repeat(64).toLowerCase(),size:123,
         slot:'/base/'+r.akey.toLowerCase()+'.pdf'}]));
     delete entries['1/C'];
-    const core={folder:'/profile',state:{entries},_hasMapping:()=>true};
+    const core={folder:'/profile',displayPath:p=>'/base/'+p.slice(12),state:{entries},_hasMapping:()=>true};
     const b=new BaiduArchiveCollectionBadges({core,formatSize,PathUtils:path,IOUtils:{exists:p=>['/base/a.pdf','/base/d.pdf'].includes(p)},
         Zotero:{Libraries:{userLibraryID:1},Attachments:{LINK_MODE_LINKED_FILE:2,resolveRelativePath:p=>'/base/'+p.slice(12)},
             DB:{queryAsync:async()=>rows}, Notifier:{registerObserver:()=>1,unregisterObserver:()=>{}}}});
@@ -90,7 +90,7 @@ test('a parent sums verified cloud-only content once and updates after a child r
         for (const ckey of ['CHILD','PARENT']) rows.push({akey:key.slice(2),source:record.source,ckey});
     }
     const present = new Set(['/local.pdf']);
-    const core = {folder:'/profile',state:{entries},backend:{pathForDigest:digest=>'/verified/'+digest},
+    const core = {folder:'/profile',displayPath:p=>p,state:{entries},backend:{pathForDigest:digest=>'/verified/'+digest},
         _hasMapping:BaiduArchiveCore.prototype._hasMapping};
     const env = {core, formatSize, PathUtils:path, IOUtils:{exists:file=>present.has(file)},
         Zotero:{Libraries:{userLibraryID:1},Attachments:{LINK_MODE_LINKED_FILE:2},DB:{queryAsync:async()=>rows},
@@ -109,4 +109,26 @@ test('a parent sums verified cloud-only content once and updates after a child r
     assert.match(badges._status('1/PARENT').tip,/仅云端的 PDF 共 20 MB/);
     assert.equal(badges._status('1/CHILD').text,'含云端附件 20 MB');
     await badges.close();
+});
+
+test('Windows badge counts mapped local-drive cloud size and does no IO on network paths',async()=>{
+    require('./addon/core.js');
+    const P=require('node:path').win32, base='C:\\Library', digest='a'.repeat(64);
+    const source='attachments:pdfs/a.pdf',winSlot=P.join(base,'pdfs','a.pdf');
+    const rows=[{ckey:'W',akey:'A',source},{ckey:'W',akey:'B',source:'\\\\other\\share\\x.pdf'}];
+    const z={isWin:true,Profile:{dir:'C:\\Profile'},Prefs:{get:()=>base},Libraries:{userLibraryID:1},
+        Attachments:{LINK_MODE_LINKED_FILE:2,resolveRelativePath:s=>P.join(base,s.slice(12))},
+        DB:{queryAsync:async()=>rows}, Notifier:{registerObserver:()=>1,unregisterObserver(){}}};
+    const touched=[];
+    const io={exists:p=>{touched.push(p);return false;}};
+    const core=new BaiduArchiveCore({Zotero:z,IOUtils:io,PathUtils:{join:P.join},backend:{
+        pathForDigest:d=>d,safeWindowsPath:(r,p)=>p===r||p.startsWith(base+'\\')?p:null
+    }});
+    core.state={entries:{'1/A':{source,slot:winSlot,archived:true,size:2e6,sha256:digest,remotePath:digest}}};
+    const badge=new BaiduArchiveCollectionBadges({Zotero:z,core,IOUtils:io,PathUtils:{join:P.join},formatSize});
+    await badge.init();
+    assert.match(badge._status('1/W').text,/2 MB/);
+    assert.ok(touched.includes(winSlot));
+    assert.ok(!touched.some(p=>p.startsWith('\\\\')));
+    await badge.close();
 });

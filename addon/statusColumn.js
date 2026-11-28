@@ -154,11 +154,15 @@ globalThis.BaiduArchiveStatusColumn = class BaiduArchiveStatusColumn {
             membership.get(id).push(col);
         }
 
-        const refs = [], groups = new Map(), byID = new Map();
+        const refs = [], groups = new Map(), byID = new Map(), resolved = new Map();
         for (const row of rows) {
             let path;
-            try { path = row.source.startsWith("/") ? row.source : this.Z.Attachments.resolveRelativePath(row.source); }
-            catch (_) {}
+            if (!resolved.has(row.source)) {
+                try {
+                    path = await this.core.displayPath(row.source,this.core.state.entries[lib + "/" + row.akey]?.slot);
+                } catch (_) {}
+                resolved.set(row.source,path);
+            } else path = resolved.get(row.source);
             const groupKey = path || row.source;
             if (!groups.has(groupKey)) groups.set(groupKey, {collections:new Set(), unfiled:false});
             const group = groups.get(groupKey);

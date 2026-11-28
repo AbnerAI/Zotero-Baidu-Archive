@@ -127,3 +127,19 @@ test('an external CLI error replaces a stale ready panel, and checking the newly
     assert.equal(view.session.state,'cliRequired');
     click(view,'check'); await tick(); assert.equal(view.session.state,'ready'); assert.equal(ready,2);
 });
+
+test('Windows setup offers the pinned vendor zip and an exe picker only after user clicks', async t=>{
+    const previous=global.Zotero;
+    t.after(()=>{global.Zotero=previous;});
+    global.Zotero={isWin:true};
+    const events=[];
+    const view=new BaiduArchiveConnectionView({connection:{setCLIPath:async p=>{events.push(p);return {state:'login'};}},
+        openURL:url=>events.push(url),pickCLI:async()=> 'C:\\Programs\\bdpan.exe'});
+    view.show(fakeWindow(),{state:'cliRequired',reason:'missing'});
+    assert.match(view.session.help.textContent,/Windows x64/);
+    assert.deepEqual(events,[]);
+    click(view,'install-guide'); await tick();
+    assert.deepEqual(events,['https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/win/3.9.0/bdpan-3.9.0-windows-amd64.zip']);
+    click(view,'choose-cli'); await tick();
+    assert.equal(events[1],'C:\\Programs\\bdpan.exe'); assert.equal(view.session.state,'login');
+});

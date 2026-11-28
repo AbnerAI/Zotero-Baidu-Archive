@@ -146,6 +146,45 @@ function backupQueue(core, onBackedUp, onLoginNeeded) {
   };
 }
 
+async function migrate(state, win, restore) {
+  if (state.migrationJob) return state.migrationJob;
+  const run = async () => {
+    let selected;
+    if (restore) {
+      const choices = await state.migration.candidates();
+      const foreign = choices.filter(choice => choice.data.device !== state.migration.device());
+      const candidates = foreign.length ? foreign : choices;
+      if (candidates.length > 1) {
+        const index = {};
+        const labels = candidates.map(({data}) => new Date(data.created).toLocaleString() + ' · ' + data.entries.length + ' 个附件 · ' + data.device.slice(0,8));
+        if (!Services.prompt.select(win, '接续附件归档', '选择旧机生成的迁移清单', labels, index)) return;
+        selected = candidates[index.value].file;
+      } else selected = candidates[0]?.file;
+    }
+    const title = restore ? '从附件目录接续归档' : '准备换机';
+    const view = new BaiduTransferView(win, title, formatSize);
+    state.restoreViews.add(view);
+    try {
+      const report = restore ? await state.migration.restore(s => view.update(s), selected)
+        : await state.migration.prepare(s => view.update(s));
+      if (restore) {
+        await updateDisplay(() => state.column.refresh());
+        await updateDisplay(() => state.badges.refresh());
+        const problems = report.missing + report.conflicts + report.unmatched;
+        view.finish('换机清单已核对', '本机 ' + report.local + ' · 仅云端 ' + report.cloud
+          + ' · 缺少本地文件 ' + report.missing + ' · 冲突 ' + report.conflicts + ' · 未匹配 ' + report.unmatched
+          + (problems ? '\n请核对原 Zotero 文献库、附件基目录及文件复制情况，再重试。' : ''), {autoClose:!problems});
+      } else {
+        view.finish('换机清单已写入附件目录', '已记录 ' + report.total + ' 个附件，目录外或无法确认的附件 ' + report.ignored
+          + ' 个。复制整个附件基目录到新机，恢复原 Zotero 文献库并选择新基目录，再到工具菜单接续归档。');
+      }
+    } catch (error) { view.finish(title + '未完成', readableError(error)); throw error; }
+    finally { state.restoreViews.delete(view); }
+  };
+  state.migrationJob = run().finally(() => { state.migrationJob = null; });
+  return state.migrationJob;
+}
+
 function attachWindow(state, win) {
   const pane = win.ZoteroPane;
   if (!pane || state.windows.has(win)) return;
@@ -164,6 +203,22 @@ function attachWindow(state, win) {
     connectItem.setAttribute('label', '连接百度网盘…');
     connectItem.addEventListener('command', openConnection);
     toolsPopup.appendChild(connectItem);
+  }
+  const migrationItems = [];
+  if (toolsPopup) {
+    for (const [id,label,restore] of [
+      ['prepare','准备换机：更新附件目录中的迁移清单…',false],
+      ['restore','从已复制的附件目录接续归档…',true]
+    ]) {
+      const entry = win.document.createXULElement('menuitem');
+      entry.id = 'baidu-archive-migration-' + id;
+      entry.setAttribute('label',label);
+      entry.addEventListener('command', () => {
+        if (state.enabled) migrate(state,win,restore).catch(e => reportError(win,'附件迁移',e));
+      });
+      toolsPopup.appendChild(entry);
+      migrationItems.push(entry);
+    }
   }
   async function viewAttachment(ids, ...args) {
     if (!state.enabled) return previous.call(this, ids, ...args);
@@ -217,6 +272,7 @@ function attachWindow(state, win) {
   state.windows.set(win, () => {
     connectItem?.removeEventListener('command', openConnection);
     connectItem?.remove();
+    for (const entry of migrationItems) entry.remove();
     if (pane.viewAttachment === viewAttachment) pane.viewAttachment = previous;
   });
   if (!state.checkedSetup && !Services.prefs.getBoolPref(SETUP_PREF,false)) {
@@ -391,7 +447,7 @@ async function runArchiveJob(state, job) {
 async function startup({ id, rootURI }) {
   await Zotero.initializationPromise;
   for (const file of ['backend.js', 'core.js', 'progress.js', 'collectionBadges.js', 'statusColumn.js',
-    'baiduConnection.js', 'connectionView.js']) {
+    'baiduConnection.js', 'connectionView.js', 'migration.js']) {
     Services.scriptloader.loadSubScriptWithOptions(rootURI + file, {
       target: globalThis, ignoreCache: true
     });
@@ -427,6 +483,9 @@ async function startup({ id, rootURI }) {
     activeArchive: null, lastResult: null, currentArchiveJob: null, waitingArchives: [], archiveCards: new Set(), archiveNeedsLogin: false,
     archiveFromMenu: (collection, win = Zotero.getMainWindow(), options = {}) => archiveFromMenu(state, collection, win, options)
   };
+  state.migration = new BaiduArchiveMigration(core);
+  core.onLedgerSaved = () => state.migration.schedule();
+  state.migration.schedule();
   runtime = state;
   state.menuID = Zotero.MenuManager.registerMenu({
     menuID: MENU_ID,
@@ -504,7 +563,9 @@ async function shutdown() {
   for (const detach of state.windows.values()) detach();
   state.windows.clear();
   if (Zotero.BaiduArchive === state) delete Zotero.BaiduArchive;
-  await Promise.allSettled([state.queue.stop(), state.activeArchive]);
+  state.migration.close();
+  state.core.onLedgerSaved = null;
+  await Promise.allSettled([state.queue.stop(), state.activeArchive, state.migrationJob]);
   state.connectionView.close();
   for (const view of state.archiveCards) view.destroy();
   for (const view of state.restoreViews) view.destroy();
@@ -512,6 +573,7 @@ async function shutdown() {
   await state.column.close();
   await state.badges.close();
   await state.core.close();
+  state.backend.close?.();
   runtime = undefined;
 }
 

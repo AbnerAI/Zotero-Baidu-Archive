@@ -36,6 +36,11 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         }
         this.state.permissions ||= {};
         await this._recover();
+        if (Object.keys(this.state.entries).length) await this._reconcileMigration();
+        this.baseObserver = this.Z.Prefs.registerObserver?.("baseAttachmentPath", () => {
+            clearTimeout(this.baseTimer);
+            this.baseTimer = setTimeout(() => this.reconcileMigration().catch(error => this.Z.logError(error)), 500);
+        });
         // A process exit during transfer can leave only our own scratch copy.
         // It is never the sole copy of an evicted file.
         for (const child of await this.io.getChildren(this.folder)) {
@@ -70,13 +75,18 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
     }
 
     async close() {
+        if (this.baseObserver !== undefined) this.Z.Prefs.unregisterObserver(this.baseObserver);
+        this.baseObserver = undefined;
+        clearTimeout(this.baseTimer);
         await this.queue.catch(() => {});
         if (this.observer) this.Z.Notifier.unregisterObserver(this.observer);
         this.observer = null;
     }
 
-    _save() {
-        return this.io.writeJSON(this.ledger, this.state, { tmpPath: this.ledger + ".tmp", flush: true });
+    async _save() {
+        await this.io.writeJSON(this.ledger, this.state, { tmpPath: this.ledger + ".tmp", flush: true });
+        try { this.onLedgerSaved?.(); }
+        catch (error) { this.Z.logError(error); }
     }
 
     _one(task) {
@@ -112,27 +122,233 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         return this._linked(item) && !item.deleted && /\.pdf$/i.test(item.attachmentPath || "");
     }
 
+    // Zotero stores attachments: paths with forward slashes on all platforms.
+    // Parse foreign absolute paths as metadata only; never pass them to local IO.
+    _pathParts(path) {
+        if (typeof path !== "string" || /[\0-\x1f]/.test(path)) return null;
+        let kind, root, rest;
+        if (/^[a-z]:[\\/]/i.test(path)) {
+            kind = "drive"; root = path[0].toUpperCase() + ":"; rest = path.slice(3).replace(/\\/g, "/");
+        } else if (/^(?:\\\\|\/\/)/.test(path)) {
+            const segments = path.slice(2).replace(/\\/g, "/").split("/");
+            const host = segments.shift(), share = segments.shift();
+            if (!host || !share || /[.]/.test(host[0]) || /[<>:"|?*]/.test(host + share) || share === ".." || share === ".") return null;
+            kind = "unc"; root = "//" + host.toLowerCase() + "/" + share; rest = segments.join("/");
+        } else if (path.startsWith("/")) {
+            kind = "posix"; root = "/"; rest = path.slice(1);
+        } else return null;
+        if (rest.endsWith("/")) rest = rest.slice(0, -1);
+        const parts = rest ? rest.split("/") : [];
+        if (parts.some(part => !part || part === "." || part === "..")) return null;
+        if (kind !== "posix" && parts.some(part => /[<>:"|?*]|[. ]$/.test(part) ||
+                /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) return null;
+        return {kind,root,parts};
+    }
+
+    nativeAbsolute(path) {
+        return this._pathParts(path)?.kind === (this.Z.isWin ? "drive" : "posix");
+    }
+
+    resolveStoredPath(source) {
+        if (this.nativeAbsolute(source)) return source;
+        if (typeof source !== "string" || !source.startsWith("attachments:") ||
+                !this.validRelativePDF(source.slice(12))) return null;
+        const path = this.Z.Attachments.resolveRelativePath(source);
+        return this.nativeAbsolute(path) ? path : null;
+    }
+
+    async displayPath(source, slot) {
+        const path = this.resolveStoredPath(source);
+        if (!path) return null;
+        // Most POSIX paths already use the ledger spelling; only an alias needs
+        // canonicalization. Windows reads also check for mapped drives and links.
+        if (!this.Z.isWin && (!slot || slot === path)) return path;
+        return await this._safePath(path) || (this.Z.isWin ? null : path);
+    }
+
     _source(item) {
-        return item.getFilePath() || null;
+        const source = item.attachmentPath;
+        if (!(typeof source === "string" && source.startsWith("attachments:") &&
+              this._validRelative(source.slice(12))) && !this.nativeAbsolute(source)) return null;
+        const path = item.getFilePath();
+        return this.nativeAbsolute(path) ? path : null;
     }
 
     _base() {
         const configured = this.Z.Prefs.get("baseAttachmentPath");
-        if (!configured || !configured.startsWith("/")) return null;
-        return this.backend.canonicalPath(configured);
+        if (!this.nativeAbsolute(configured)) return null;
+        return this.Z.isWin ? this.backend.safeWindowsPath(configured, configured) : this.backend.canonicalPath(configured);
     }
 
     _fold(path) { return path.normalize("NFC").toLowerCase(); }
 
-    _under(base, path) {
-        // Use the real, case-preserving result. Case folding is only used for
-        // collision detection, never for authorizing a file outside the root.
-        return !!base && !!path && path.startsWith(base.replace(/\/$/, "") + "/");
+    _relativeUnder(base, path) {
+        const root = this._pathParts(base), file = this._pathParts(path);
+        // Drive-letter case is immaterial, but Windows can enable per-directory
+        // case sensitivity. A case-folded path prefix cannot authorize an unlink.
+        if (!root || !file || root.kind !== file.kind || root.root !== file.root ||
+                file.parts.length <= root.parts.length || root.parts.some((p,i) => p !== file.parts[i])) return null;
+        return file.parts.slice(root.parts.length).join("/");
+    }
+
+    _under(base, path) { return this._relativeUnder(base, path) !== null; }
+
+    _validRelative(relative) {
+        return typeof relative === "string" && !/^[a-z]:/i.test(relative) && !/[\\\0-\x1f]/.test(relative)
+            && relative.split("/").every(part => part && part !== "." && part !== "..");
+    }
+
+    validRelativePDF(relative) { return this._validRelative(relative) && /\.pdf$/i.test(relative); }
+
+    relativePDFPath(base, path) {
+        const relative = this._relativeUnder(base, path);
+        return this.validRelativePDF(relative) ? relative : null;
+    }
+
+    async safeDestination(relative) {
+        if (!this.validRelativePDF(relative)) return null;
+        const base = await this._base();
+        return base ? this._safePath(this.paths.join(base, ...relative.split("/"))) : null;
+    }
+
+    _portableRelative(entry, oldBase) {
+        const source = entry.source;
+        if (typeof source !== "string") return null;
+        const isRelative = source.startsWith("attachments:");
+        const relative = entry.relativePath ?? (isRelative ? source.slice(12) : this.relativePDFPath(entry.basePath || oldBase, source));
+        if (!this.validRelativePDF(relative)) return null;
+        const suffix = "/" + relative;
+        const endsWithRelative = p => {
+            const a = this._pathParts(p);
+            return !!a && ("/" + a.parts.join("/")).endsWith(suffix);
+        };
+        if (isRelative ? source.slice(12) !== relative : !endsWithRelative(source)) return null;
+        if (entry.slot && (!endsWithRelative(entry.slot) ||
+            (entry.basePath && this.relativePDFPath(entry.basePath, entry.slot) !== relative))) return null;
+        return relative;
+    }
+
+    reconcileMigration(previousBase) {
+        return this._one(() => this._reconcileMigration(previousBase));
+    }
+
+    async _reconcileMigration(previousBase) {
+        const result = {updated:0, relinked:0, keptLocal:0, conflicts:[], unresolved:[]};
+        const configured = this.Z.Prefs.get("baseAttachmentPath");
+        if (!this.nativeAbsolute(configured)) return result;
+        if (!this.Z.isWin && !await this.io.exists(configured)) return result;
+        const base = await this._base();
+        if (!base) return result;
+        const oldBase = previousBase || this.state.basePath || base;
+        const lib = this.Z.Libraries.userLibraryID;
+        const changedIDs = [];
+        for (const [ref, entry] of Object.entries(this.state.entries)) {
+            if (!ref.startsWith(lib + "/") || !this._hasMapping(entry)) continue;
+            const relative = this._portableRelative(entry, oldBase);
+            if (!relative) { result.unresolved.push(ref); continue; }
+            const dest = this.paths.join(base, ...relative.split("/"));
+            const moved = (entry.basePath || oldBase) !== base || (entry.slot && entry.slot !== dest) ||
+                (!entry.basePath && this._pathParts(entry.source) && entry.source !== dest);
+            if (!moved && entry.basePath === base && entry.relativePath === relative) continue;
+            if (moved && !entry.basePath) {
+                // Remember the previous base even if the new destination is
+                // occupied. A later verification can still resolve the old source.
+                const oldSlot = entry.slot?.replace(/\\/g, "/");
+                const prefix = oldSlot?.slice(0, -(relative.length + 1));
+                entry.basePath = oldSlot ? (prefix?.endsWith(":") ? prefix + "/" : prefix || "/") : oldBase;
+                entry.relativePath = relative;
+                this.migrationDirty = true;
+            }
+            const item = await this.Z.Items.getByLibraryAndKeyAsync(lib, ref.slice(String(lib).length + 1));
+            if (!this._pdf(item) || await this._safePath(dest) !== dest ||
+                (item.parentID && (await this.Z.Items.getAsync(item.parentID))?.deleted)) {
+                result.unresolved.push(ref); continue;
+            }
+            const originalSource = item.attachmentPath;
+            const currentPath = this._source(item);
+            // Zotero may already have converted the source to its new absolute
+            // or relative representation. Never follow an unrelated relink.
+            if (originalSource !== entry.source && originalSource !== dest && originalSource !== "attachments:" + relative) {
+                result.unresolved.push(ref); continue;
+            }
+            const nativeRelink = await this._safePath(currentPath) !== dest;
+            if (nativeRelink && (!moved || !this._pathParts(entry.source) || originalSource !== entry.source ||
+                (currentPath && currentPath !== entry.source))) {
+                result.unresolved.push(ref); continue;
+            }
+            // On Windows an existing drive-letter path can refer to a mapped
+            // drive. Ask the platform validator before probing any old file.
+            let oldLocal = null;
+            if (nativeRelink && currentPath && this.nativeAbsolute(currentPath)) {
+                oldLocal = this.Z.isWin ? await this.backend.safeWindowsPath(entry.basePath || oldBase, currentPath) : currentPath;
+            }
+            if (oldLocal && await this.io.exists(oldLocal) &&
+                (!await this.io.exists(dest) || (await this.backend.stat(oldLocal))?.size !== entry.size ||
+                 await this.backend.sha256(oldLocal) !== entry.sha256)) {
+                result.unresolved.push(ref); continue;
+            }
+            let materialized = false;
+            if (moved && await this.io.exists(dest)) {
+                // A migrated local copy may carry any timestamp. Establish its
+                // identity from bytes before changing a link or eviction history.
+                const size = (await this.backend.stat(dest))?.size;
+                if (size !== entry.size || await this.backend.sha256(dest) !== entry.sha256) {
+                    result.conflicts.push(ref); continue;
+                }
+                materialized = entry.archived === true;
+            }
+            if (await this._base() !== base || await this._safePath(dest) !== dest ||
+                item.attachmentPath !== originalSource) throw new Error("迁移期间附件路径发生了变化，请重新核对。");
+            if (nativeRelink) {
+                // Journal the verified old root before updating the native link.
+                // A restart between these writes can safely finish either representation.
+                if (this.migrationDirty) await this._save();
+                try {
+                    item.attachmentPath = dest;
+                    if (await this._safePath(this._source(item)) !== dest) throw new Error("Zotero 未能解析迁移后的附件路径。");
+                    await item.saveTx({skipDateModifiedUpdate:true});
+                } catch (error) {
+                    item.attachmentPath = originalSource;
+                    throw error;
+                }
+                result.relinked++;
+            }
+            if (moved) {
+                // Old permissions authorize a particular physical location and
+                // collection membership. Require current consent at the new root.
+                delete this.state.permissions[ref];
+                if (entry.slot || materialized) entry.slot = dest;
+                if (materialized) {
+                    entry.archived = false;
+                    entry.wasArchived = true;
+                    result.keptLocal++;
+                }
+            }
+            entry.source = item.attachmentPath;
+            entry.basePath = base;
+            entry.relativePath = relative;
+            changedIDs.push(item.id);
+            result.updated++;
+            this.migrationDirty = true;
+        }
+        if (this.state.basePath !== base) { this.state.basePath = base; this.migrationDirty = true; }
+        if (this.migrationDirty) {
+            await this._save();
+            this.migrationDirty = false;
+        }
+        if (changedIDs.length) {
+            await this.Z.Notifier.trigger?.("refresh", "item", changedIDs);
+        }
+        return result;
     }
 
     async _safePath(path) {
         const base = await this._base();
-        if (!base || !path?.startsWith("/") || path.split("/").some(s => s === "." || s === "..")) return null;
+        if (!base || !this.nativeAbsolute(path)) return null;
+        if (this.Z.isWin) {
+            if (!this._under(base,path)) return null;
+            return this.backend.safeWindowsPath(base,path);
+        }
         const leaf = this.Z.File.pathToFile(path);
         if (leaf.exists() && leaf.isSymlink()) return null;
         // Reject a dangling symlink at the destination even though exists() may
@@ -162,7 +378,8 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         const { path, held } = tx;
         const restoring = tx.kind === "restore";
         const pattern = restoring ? /^\.zotero-baidu-publish-[a-z0-9]{24}$/i : /^\.zotero-baidu-hold-[a-z0-9]{24}$/i;
-        if (this.paths.parent(held) !== this.paths.parent(path)
+        if (!this.nativeAbsolute(path) || !this.nativeAbsolute(held) ||
+                this.paths.parent(held) !== this.paths.parent(path)
                 || !pattern.test(this.paths.filename(held))
                 || !(await this._safePath(path)) || !(await this._safePath(held))) {
             throw new Error("归档暂存文件位置已改变，无法安全恢复。请保留文件并检查归档记录。");
@@ -382,6 +599,9 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         if (items.some(item => !this._pdf(item) || item.attachmentPath !== sources.get(this._ref(item)))) {
             throw new Error("备份期间附件的链接或记录已改变，已保留文件。");
         }
+        const basePath = await this._base();
+        const relativePath = this.relativePDFPath(basePath, path);
+        if (!relativePath) throw new Error("附件已离开本次备份的基目录。");
         const previousEntries = new Map();
         let relinked = false;
         for (const item of items) {
@@ -395,10 +615,11 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 || (previous.archived === true && previous.wasArchived === true));
             const cloudObject = result.cloudObject || null;
             if (old?.sha256 !== sha256 || old.remotePath !== result.remotePath
+                    || old.basePath !== basePath || old.relativePath !== relativePath
                     || JSON.stringify(old.cloudObject || null) !== JSON.stringify(cloudObject)) {
                 previousEntries.set(key, previous);
                 this.state.entries[key] = { slot:keepHistory ? path : old?.slot, wasArchived:keepHistory || old?.wasArchived,
-                    source: item.attachmentPath, size, sha256,
+                    source: item.attachmentPath, basePath, relativePath, size, sha256,
                     remotePath: result.remotePath, cloudObject, archived: old?.archived || false };
                 if (moved) {
                     delete this.state.permissions[key];
@@ -543,10 +764,10 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
             const item = byID.get(row.itemID);
             if (!item) throw new Error("附件清单在读取期间发生变化。");
             const path = this._source(item);
-            if (!path?.startsWith("/")) continue;
+            if (!path) continue;
             let canonical;
             try {
-                canonical = await this.backend.canonicalPath(path);
+                canonical = this.Z.isWin ? await this._safePath(path) || path : await this.backend.canonicalPath(path);
             } catch (_) {
                 // Missing paths still participate in the plan; they are never
                 // released. Canonicalize the parent where possible.
@@ -657,7 +878,14 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 if (this._open(group.items)) return { status: "skipped" };
                 const before = await this.backend.freeSpace(parent);
                 if (shouldStop()) return { status: "stopped" };
-                await this.io.remove(held);
+                if (this.Z.isWin) {
+                    const canFinish = () => !shouldStop() && !this._open(group.items);
+                    if (!await this.backend.removeHeldWindows(held, identity, record.sha256, canFinish)) {
+                        return {status:shouldStop() ? "stopped" : "skipped"};
+                    }
+                } else {
+                    await this.io.remove(held);
+                }
                 const after = await this.backend.freeSpace(parent);
                 return { status: "archived", bytes: identity.allocatedBytes, observedFreeBytes: after - before,
                     size: record.size, sha256: record.sha256, verification: record.verification };

@@ -18,6 +18,7 @@ MODULES = (
     "connectionView.js",
     "core.js",
     "manifest.json",
+    "migration.js",
     "progress.js",
     "statusColumn.js",
 )

@@ -1,0 +1,55 @@
+name: Zotero compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test migration records and build the XPI
+        shell: bash
+        run: |
+          node --test check-migration.cjs
+          python build.py
+      - name: Run Zotero on a Windows x64 NTFS volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'compatibility'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $installer = Join-Path $dir 'Zotero.exe'
+          Invoke-WebRequest 'https://download.zotero.org/client/release/10.0.8/Zotero-10.0.8_x64_setup.exe' -OutFile $installer
+          $unpacked = Join-Path $dir 'zotero'
+          7z x -y "-o$unpacked" $installer | Out-Null
+          if ($LASTEXITCODE) { throw 'Could not unpack Zotero' }
+          $app = Get-ChildItem -Path $unpacked -Filter zotero.exe -Recurse | Select-Object -First 1
+          if (!$app) { throw 'Zotero executable missing' }
+          $zip = Join-Path $dir 'bdpan.zip'
+          Invoke-WebRequest 'https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/win/3.9.0/bdpan-3.9.0-windows-amd64.zip' -OutFile $zip
+          Expand-Archive $zip (Join-Path $dir 'tool')
+          $cli = Get-ChildItem -Path (Join-Path $dir 'tool') -Filter bdpan.exe -Recurse | Select-Object -First 1
+          python ci/run-native.py $app.FullName $cli.FullName
+      - name: Run Zotero on Apple Silicon
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o zotero.dmg https://download.zotero.org/client/release/10.0.9/Zotero-10.0.9.dmg
+          mkdir zba-mounted zba-tool
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/zba-mounted" zotero.dmg
+          curl -fsSL --retry 2 -o bdpan.tgz https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/mac-arm/3.9.0/bdpan-3.9.0-darwin-arm64.tar.gz
+          tar -xzf bdpan.tgz -C zba-tool
+          cli="$(find "$RUNNER_TEMP/zba-tool" -type f -name bdpan | head -1)"
+          python3 "$GITHUB_WORKSPACE/ci/run-native.py" "$RUNNER_TEMP/zba-mounted/Zotero.app/Contents/MacOS/zotero" "$cli"

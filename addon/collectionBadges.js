@@ -100,7 +100,7 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
             if (!disks.has(row.source)) {
                 let path, present = null;
                 try {
-                    path = row.source.startsWith("/") ? row.source : this.Z.Attachments.resolveRelativePath(row.source);
+                    path = await this.core.displayPath(row.source,record?.slot);
                     if (path) present = await this.io.exists(path);
                 } catch (_) {}
                 disks.set(row.source, {path, present});

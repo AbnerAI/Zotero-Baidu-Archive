@@ -120,18 +120,22 @@ globalThis.BaiduArchiveConnectionView = class BaiduArchiveConnectionView {
             dismiss("稍后");
         } else if (state === "cliRequired") {
             const supported = s.cliReason !== "platform";
-            s.help.textContent = supported
-                ? "本插件使用百度官方工具 bdpan 3.9.0（Intel Mac 版）。按百度的安装说明装好后，回到这里点「重新检查」。"
-                : "此版本需要以 Intel 架构运行的 macOS Zotero。";
+            const windows = globalThis.Zotero?.isWin && supported;
+            s.help.textContent = windows
+                ? "从百度下载 Windows x64 版 bdpan 3.9.0，解压后点「选择 bdpan.exe」选取其中的程序。"
+                : supported ? "本插件使用百度官方工具 bdpan 3.9.0。请安装与 Zotero 架构对应的 macOS 版本，然后回到这里点「重新检查」。"
+                : "此版本支持 Windows x64 和 macOS（Intel 或 Apple Silicon）版 Zotero。";
             s.status.textContent = extra || (supported ? "尚未找到可用的百度网盘工具。" : "此设备与当前版本不兼容。");
-            add("install-guide","打开百度官方安装说明",async () => {
+            add("install-guide",windows ? "从百度下载 Windows 工具" : "打开百度官方安装说明",async () => {
                 try {
-                    await this.openURL("https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/SKILL.md#安装");
+                    await this.openURL(windows
+                        ? "https://issuecdn.baidupcs.com/issue/netdisk/ai-bdpan/win/3.9.0/bdpan-3.9.0-windows-amd64.zip"
+                        : "https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/SKILL.md#安装");
                 } catch (_) {
                     if (this.session === s) s.status.textContent = "安装说明未能打开，请检查浏览器后重试。";
                 }
             });
-            if (supported) add("choose-cli","选择已安装的 bdpan",run("setCLIPath"));
+            if (supported) add("choose-cli",windows ? "选择 bdpan.exe" : "选择已安装的 bdpan",run("setCLIPath"));
             add("check","重新检查",run("status"));
             dismiss("关闭");
         } else if (state === "login" || state === "expired") {
