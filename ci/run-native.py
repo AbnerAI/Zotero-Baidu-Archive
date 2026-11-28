@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import shutil
 import tempfile
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -36,10 +37,13 @@ with tempfile.TemporaryDirectory(prefix="zba-native-") as scratch:
              "network.proxy.http_port":9,"network.proxy.ssl":"127.0.0.1","network.proxy.ssl_port":9}
     (profile/"user.js").write_text("".join("user_pref("+json.dumps(k)+", "+json.dumps(v)+");\n" for k,v in prefs.items()))
     (base/"synthetic-smoke.json").write_text(json.dumps({"kind":"zba-native","base":str(linked)}))
-    env = dict(os.environ, MOZ_HEADLESS="1", MOZ_CRASHREPORTER_DISABLE="1",
+    env = dict(os.environ, MOZ_HEADLESS="1", MOZ_CRASHREPORTER_DISABLE="1", XDG_CONFIG_HOME=str(config),
                BDPAN_CONFIG_PATH=str(config/"config.json"), BDPAN_CONFIG_DIR=str(config))
-    proc = subprocess.Popen([str(app),"-headless","-no-remote","-profile",str(profile),"-datadir",str(data),"-offline",
-                             "-ZoteroSkipBundledFiles","-ZoteroDebugText"],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    args = [str(app),"-headless","-no-remote","-profile",str(profile),"-datadir",str(data),"-offline",
+                             "-ZoteroSkipBundledFiles","-ZoteroDebugText"]
+    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+        args = ["/usr/bin/sandbox-exec","-p",'(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',*args]
+    proc = subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     try:
         log = proc.communicate(timeout=170)[0]
     except subprocess.TimeoutExpired:

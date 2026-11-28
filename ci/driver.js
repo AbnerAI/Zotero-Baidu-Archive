@@ -1,7 +1,8 @@
 async function runSmoke(rootURI) {
     const root = PathUtils.parent(Zotero.Profile.dir);
     const marker = await IOUtils.readJSON(PathUtils.join(root,"synthetic-smoke.json"));
-    if (marker.kind !== "zba-native" || marker.base !== Zotero.Prefs.get("baseAttachmentPath")) return;
+    if (marker.kind !== "zba-native" || marker.base !== PathUtils.join(root,"linked") ||
+        marker.base !== Zotero.Prefs.get("baseAttachmentPath") || Zotero.DataDirectory.dir !== PathUtils.join(root,"data")) return;
     const report = {};
     const check = (value, message) => { if (!value) throw Error(message); };
     try {
@@ -12,12 +13,14 @@ async function runSmoke(rootURI) {
         await plugin.queue.stop();
         const b = plugin.backend;
         report.abi = Services.appinfo.XPCOMABI;
+        // The only permitted vendor invocation is the offline version check.
+        b.command = async () => { throw Error("External cloud command is disabled in this fixture"); };
         const exe = await b.getCLI();
         const version = await b.run(exe,["version","--no-check-update"]);
         check(!version.code && /3\.9\.0/.test(version.stdout + version.stderr),"Official CLI failed to start");
         if (Zotero.isWin) {
-            Services.scriptloader.loadSubScriptWithOptions(rootURI+"platform-smoke.js",{target:globalThis});
-            await globalThis.testWindowsBackend(b, marker.base);
+            Services.scriptloader.loadSubScriptWithOptions(rootURI+"platform-smoke.js",{target:globalThis,ignoreCache:true});
+            report.ntfs = await globalThis.testWindowsBackend(b, marker.base);
         }
         const path = PathUtils.join(marker.base,"Smoke paper.pdf");
         await IOUtils.writeUTF8(path,"%PDF-1.4\nSynthetic test fixture\n%%EOF\n",{noOverwrite:true});

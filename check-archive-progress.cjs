@@ -264,3 +264,27 @@ test('automatic backup retains its pending PDF until an installed CLI can resume
     await queue.resume();
     assert.equal(attempts,2); assert.equal(stored,'[]'); await queue.stop();
 });
+
+test('upgrade resumes the validated private queue once, preserves order and reports it to the UI',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win=testWindow();win.confirm=()=>{throw Error('Queue was already approved');};
+    const cols=[collect('PAPER001',15),collect('PAPER002',16)];
+    const receipt={version:1,state:'paused',resume:cols.map((c,i)=>({libraryID:1,collectionKey:c.key,restoredOnly:!!i}))};
+    const writes=[];
+    const resume=vm.runInNewContext(readFileSync(require.resolve('./addon/bootstrap.js'),'utf8')+'\n;resumePausedUpgrade',
+      {BaiduTransferView,PathUtils:{join:require('node:path').join}, IOUtils:{
+        exists:async()=>true,readJSON:async()=>structuredClone(receipt),writeJSON:async(_,r)=>writes.push(structuredClone(r))},
+       Zotero:{getMainWindow:()=>win,Libraries:{userLibraryID:1},logError(){},Collections:{getByLibraryAndKeyAsync:async(_,k)=>library.get(k)}}});
+    const calls=[],gate=Promise.withResolvers();
+    const state=archiveState(async(col,_progress,opts)=>{
+        calls.push([col.key,opts.restoredOnly]);return calls.length===1?gate.promise:baseReport;
+    });
+    state.core.folder='/test/private-profile/baidu-attachment-archive';
+    const run=resume(state,win);
+    await tick();assert.equal(state.currentArchiveJob.collection.key,'PAPER001');
+    assert.equal(state.waitingArchives[0].collection.key,'PAPER002');
+    assert.equal(resume(state,win),run);
+    gate.resolve(baseReport);await run;
+    assert.deepEqual(calls,[['PAPER001',false],['PAPER002',true]]);
+    assert.equal(writes[0].resume.length,1);assert.equal(writes.at(-1).state,'completed');
+});

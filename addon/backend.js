@@ -266,7 +266,8 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
             const scratch = PathUtils.join(folder, "runtime-" + Services.uuid.generateUUID().toString() + ".tmp");
             try {
                 await IOUtils.copy(source, scratch, {noOverwrite:true});
-                if (Zotero.File.pathToFile(scratch).isSymlink() || await this.sha256(scratch) !== this.cliBuild.sha256) {
+                if ((Zotero.isWin && !this.safeWindowsPath(folder, scratch)) || Zotero.File.pathToFile(scratch).isSymlink()
+                        || await this.sha256(scratch) !== this.cliBuild.sha256) {
                     throw this.cliError("unverified");
                 }
                 if (!Zotero.isWin) await IOUtils.setPermissions(scratch, 0o700);
@@ -579,7 +580,7 @@ class BaiduArchiveWindowsFiles {
             const count = read.value;
             if (!count) break;
             if (count > data.length || (total += count) > size) throw this.unsafe();
-            hash.update(data,count);
+            hash.update(data.subarray(0,count),count);
             if (total % (8 * data.length) === 0) await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
         }
         if (total !== size) throw this.unsafe();

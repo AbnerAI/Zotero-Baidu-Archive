@@ -6,33 +6,31 @@
 
 ```mermaid
 flowchart TD
-    item["Zotero 原文献条目和附件"] -.-> notes["笔记和阅读器批注<br/>保存在 Zotero 文献库"]
-    item --> local["本机保存外链 PDF"]
-    local -->|"自动备份"| backup["上传至百度网盘<br/>回读文件并校验 SHA-256"]
-    backup -->|"右键归档分类"| safe{"备份与本机文件一致，且<br/>其他在用分类无需保留？"}
-    safe -->|"否"| keep["保留本机 PDF"]
-    safe -->|"是"| cloud["释放本机空间<br/>百度网盘保留已校验的 PDF"]
-    cloud -->|"双击原文献条目"| restore["下载并校验 SHA-256<br/>打开原附件"]
-    classDef zotero fill:#eef3ff,stroke:#506b9e,color:#172942;
-    classDef baidu fill:#e7f5ef,stroke:#39745d,color:#143a2e;
-    classDef choice fill:#fff5de,stroke:#986d28,color:#4a3410;
-    class item,notes,local,keep,restore zotero;
-    class backup,cloud baidu;
-    class safe choice;
+    local["本机外链 PDF"] -->|"自动备份，回读校验"| baidu["百度网盘中的已校验副本"]
+    baidu -->|"归档分类，共用 PDF 留在本机"| cloud["仅云端的附件"]
+    cloud -->|"打开 Zotero 原附件"| reader["下载并校验 PDF，继续查看原批注"]
+    local -->|"复制整个链接附件基目录"| folder["新机上的本地 PDF 和迁移清单"]
+    library["原 Zotero 文献库<br/>条目、笔记、批注和笔记内嵌图片"] --> next["在新机 Zotero 中接续附件归档"]
+    folder --> next
+    next -->|"打开仅云端的论文"| reader
 ```
-
-*新附件自动备份后仍可离线阅读。何时释放本地副本，由你在分类菜单里决定。*
 
 ## 安装与连接
 
-**0.1.6 已在 Intel Mac、Zotero 10.0.9 和百度个人命令行工具 bdpan 3.9.0 上验证。** 本版适用于 Intel 版 macOS Zotero，插件清单允许安装在 Zotero 10.0.9 至 10.x。
+**0.2.0 支持 Zotero 10.0.8 至 10.x**，适用于 Intel Mac、Apple Silicon Mac 和 Windows x64。Windows 的链接附件基目录须位于**本机固定 NTFS 磁盘**，目录路径应避开网络共享、目录联接和符号链接。
 
-1. 在本仓库的 **Releases** 下载 `zotero-baidu-archive-0.1.6.xpi`。打开 Zotero 的「工具 → 插件」，在齿轮菜单里选择「从文件安装插件」，选中下载的 XPI。
-2. 在「设置 → 高级 → 文件和文件夹」中设置**链接附件的基目录**。插件处理个人文献库中位于此目录内的外链 PDF。如果你用 Attanger 管理附件，确认它的目标文件夹位于该基目录内。
-3. 打开「工具 → 连接百度网盘」。首次使用可点「打开百度官方安装说明」单独安装 bdpan，完成后点「重新检查」。如果已经安装，也可以点「选择已安装的 bdpan」指定程序。[百度官方安装脚本](https://raw.githubusercontent.com/baidu-netdisk/bdpan-storage/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/scripts/install.sh)
-4. 在向导中打开百度官方授权页。授权完成后，回到 Zotero 点「我已完成授权，检查连接」。从 0.1.5 升级时，插件可以复用通过校验的本机工具及仍然有效的授权。
+1. 下载 `zotero-baidu-archive-0.2.0.xpi`。在 Zotero 的「工具 → 插件」中打开齿轮菜单，选择「从文件安装插件」。[下载最新发行版](https://github.com/AbnerAI/Zotero-Baidu-Archive/releases/latest)
+2. 在「设置 → 高级 → 文件和文件夹」中设置**链接附件的基目录**。插件处理个人文献库中位于此目录内的外链 PDF。Zotero 自带创建链接附件的功能，无需安装 ZotFile。也可以使用 Attanger 整理附件，将它的目标文件夹设在基目录内即可。
+3. 打开「工具 → 连接百度网盘」。在 Mac 上，按百度官方说明安装与 Zotero 架构相符的工具，点击「重新检查」或「选择已安装的 bdpan」。在 Windows 上，点击「从百度下载 Windows 工具」，解压后点击「选择 bdpan.exe」选中程序。[百度官方安装说明](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/SKILL.md#安装)
+4. 点击「打开百度官方授权页」。在百度页面完成授权后，回到 Zotero 点击「我已完成授权，检查连接」。
 
-插件会核对 Intel 版 bdpan 3.9.0（`darwin-amd64`）的 SHA-256，然后使用本机私有副本。支持的校验值为 `470092e8eeae2cf232348c28b2e4da043510d7134fa41b6fdf521ab6d0917a8f`。其他版本或架构会在向导中提示。
+**bdpan 3.9.0** 由百度单独提供。XPI 中包含插件代码和许可证。插件在运行百度工具前，会按当前 Zotero 的架构核对解压后可执行文件的 SHA-256。
+
+| 平台 | 可执行文件的 SHA-256 |
+| --- | --- |
+| macOS Intel（`darwin-amd64`） | `470092e8eeae2cf232348c28b2e4da043510d7134fa41b6fdf521ab6d0917a8f` |
+| macOS Apple Silicon（`darwin-arm64`） | `fb590b99c5eee7223cc035883ebb9e8d1dab77fc827cdd5e7d25f67efaffc1dc` |
+| Windows x64（`windows-amd64`） | `508d05417f29cea545846ac02ef32cbed288d5304a394c43c15b2150265235ae` |
 
 ## 归档、取回与再次归档
 
@@ -58,15 +56,16 @@ flowchart TD
 
 左侧分类标签会显示「已归档 20 MB」或「部分归档 2 GB」等状态。容量包含该分类及子分类中当前仅存云端的 PDF，相同内容只计一次。取回文件后，这个数字会随之更新。
 
-## 笔记与迁移
+## 换机后接续归档
 
-百度网盘中的独立归档目录是 `/apps/bdpan/ZoteroArchive/v1/`。每个 PDF 按内容的 SHA-256 保存，即使两份不同的附件显示同一个标题，也能区分。归档保留 Zotero 原附件标识，文字笔记、阅读器高亮、批注及笔记内嵌图片仍由 Zotero 管理。[Zotero 数据目录与备份](https://www.zotero.org/support/zotero_data)
+换机需要**原 Zotero 文献库**、**整个链接附件基目录**，以及**同一个百度网盘账号**。如果基目录名为 `ZoteroLinkDest`，请复制整个文件夹。新电脑可以使用不同的路径或盘符。
 
-迁移电脑或从备份恢复时，需要一起保留下列三个目录。
+1. **在旧机准备目录。** 等备份和归档任务结束，在「工具」菜单选择「准备换机：更新附件目录中的迁移清单…」。插件会在基目录下写入 `ZoteroArchive-Migration-<设备标识>.json`，记录附件标识和文件校验值。连同这份清单、各级子目录和本地 PDF 一起复制整个基目录。仅云端的 PDF 会继续留在百度网盘。
+2. **在新机恢复原 Zotero 文献库。** 可以用同一个 Zotero 账号同步原库。如果采用这种方式，请确认笔记中的内嵌图片也已同步到新机。需要完整离线搬迁时，先关闭 Zotero，再复制整个 **Zotero 数据目录**，一起保留 `zotero.sqlite` 和 `storage/`。数据库里有笔记正文、高亮和附件关系，笔记内嵌图片的原文件保存在 `storage/`。若新机已有文献库，先单独备份再恢复。运行中的数据库应保存在百度网盘、OneDrive 等桌面同步目录之外。[Zotero 数据目录与备份](https://www.zotero.org/support/zotero_data)
+3. **在新机关联附件。** 将链接附件基目录指向刚复制的文件夹，装好插件，连接同一个百度账号。选择「工具 → 从已复制的附件目录接续归档…」。如果有多台旧机的清单，选择本次复制来源。结果会分别列出本地、仅云端、缺少本地文件、冲突和未匹配的数量。
+4. 各打开一份本地和仅云端的论文。前者会直接打开，后者按需下载，原附件上的批注仍能对应。如果出现缺失、冲突或未匹配，请核对文献库、复制情况和新基目录后再重试。
 
-- **Zotero 配置目录下的 `baidu-attachment-archive/`**，其中的 `manifest.json` 记录每个附件对应哪个云端 PDF。
-- **Zotero 数据目录**，保存文献库数据库、笔记、批注及本地存储的内嵌图片等文件。
-- **链接附件的基目录**，保存仍留在本机的外链 PDF。
+迁移清单随整个附件目录一起搬走。接续归档会关联已有的附件记录。笔记、批注和内嵌图片沿用同一文献库中的原始记录，每条笔记只保留一份。百度归档按 PDF 内容哈希存放在 `/apps/bdpan/ZoteroArchive/v1/`，因此标题相同、内容不同的附件也可分别取回。
 
 ## 测试与构建
 
@@ -77,7 +76,9 @@ node --test check-*.cjs
 python3 build.py
 ```
 
-安装包生成在 `dist/zotero-baidu-archive-0.1.6.xpi`。构建脚本会输出 SHA-256，相同源码生成字节一致的 XPI。
+安装包生成在 `dist/zotero-baidu-archive-0.2.0.xpi`。构建脚本会输出 SHA-256，相同源码生成字节一致的 XPI。
+
+已在 Intel Mac 的 Zotero 10.0.9 上通过两个独立配置完成换机测试，核对了混合分类、笔记正文、高亮位置和笔记内嵌图片的原始字节。仓库另提供 Windows x64 和 Apple Silicon 的原生兼容性测试任务，执行结果随各次提交记录。[兼容性测试配置](.github/workflows/compatibility.yml)
 
 ## 许可
 

@@ -356,6 +356,48 @@ function archiveFromMenu(state, collection, win, options = {}) {
   return job.promise;
 }
 
+// A local upgrade can interrupt a pre-approved queue after the active PDF is safe.
+// Completion acknowledgements are persisted in the original submission order.
+function resumePausedUpgrade(state, win = Zotero.getMainWindow()) {
+  if (state.upgradeResume) return state.upgradeResume;
+  if (!win || !state.enabled) return Promise.resolve();
+  const file = PathUtils.join(state.core.folder,'paused-queue-v1.json');
+  const run = async () => {
+    if (!await IOUtils.exists(file)) return;
+    const receipt = await IOUtils.readJSON(file);
+    if (receipt.version !== 1 || receipt.state !== 'paused') return;
+    const jobs = receipt.resume;
+    if (!Array.isArray(jobs) || jobs.some(j => !j || j.libraryID !== Zotero.Libraries.userLibraryID
+      || !/^[A-Z0-9]{8}$/.test(j.collectionKey) || typeof j.restoredOnly !== 'boolean')) {
+      throw new Error('已暂停的分类队列无法验证，已保留记录。');
+    }
+    const submitted = [];
+    for (const spec of jobs) {
+      const collection = await Zotero.Collections.getByLibraryAndKeyAsync(spec.libraryID,spec.collectionKey);
+      if (!state.enabled) return;
+      if (!collection || collection.deleted) { submitted.push(null); continue; }
+      let job = matchingArchive(state,collection,spec.restoredOnly);
+      if (!job) {
+        job = {collection,win,restoredOnly:spec.restoredOnly};
+        job.promise = new Promise((resolve,reject) => {job.resolve=resolve;job.reject=reject;});
+        state.waitingArchives.push(job);
+      }
+      submitted.push(job.promise);
+    }
+    updateArchiveQueue(state);
+    startNextArchive(state);
+    for (const promise of submitted) {
+      const report = promise && await promise;
+      if (!state.enabled || report?.cancelled || report?.requiredCLI || report?.needsAuthorization) return;
+      jobs.shift();
+      if (!jobs.length) receipt.state = 'completed';
+      await IOUtils.writeJSON(file,receipt,{tmpPath:file+'.tmp',flush:true});
+    }
+  };
+  state.upgradeResume = run().finally(() => {state.upgradeResume=null;});
+  return state.upgradeResume;
+}
+
 function startNextArchive(state) {
   if (!state.enabled || state.archiveNeedsLogin || state.currentArchiveJob || !state.waitingArchives.length) return;
   const job = state.waitingArchives.shift();
@@ -467,6 +509,7 @@ async function startup({ id, rootURI }) {
       if (!state.enabled) return;
       Services.prefs.setBoolPref(SETUP_PREF,true);
       resumeArchiveQueue(state);
+      void state.resumePausedUpgrade().catch(error => Zotero.logError(error));
       void queue.resume().catch(error => Zotero.logError(error));
     }
   });
@@ -483,6 +526,7 @@ async function startup({ id, rootURI }) {
     activeArchive: null, lastResult: null, currentArchiveJob: null, waitingArchives: [], archiveCards: new Set(), archiveNeedsLogin: false,
     archiveFromMenu: (collection, win = Zotero.getMainWindow(), options = {}) => archiveFromMenu(state, collection, win, options)
   };
+  state.resumePausedUpgrade = () => resumePausedUpgrade(state);
   state.migration = new BaiduArchiveMigration(core);
   core.onLedgerSaved = () => state.migration.schedule();
   state.migration.schedule();
@@ -539,6 +583,7 @@ async function startup({ id, rootURI }) {
   state.observer = Zotero.Notifier.registerObserver(queue, ['item'], id, 120);
   for (const win of Zotero.getMainWindows()) attachWindow(state, win);
   Zotero.BaiduArchive = state;
+  void state.resumePausedUpgrade().catch(error => Zotero.logError(error));
 }
 
 function onMainWindowLoad({ window }) {
