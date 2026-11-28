@@ -67,23 +67,57 @@ test('archive stays visible throughout a long transfer, shows verified MB, and c
     assert.equal(state.archiveView,null);
 });
 
-test('a completed archive can be closed early, and its timer cannot dismiss a subsequent failure',async t=>{
+for (const [name, fields, expected] of [
+    ['completed',{},/本次已归档/],
+    ['already in the cloud',{archived:0,archivedBytes:0,bytes:0,alreadyArchived:3},/原已仅云端 3 个/],
+    ['all skipped',{archived:0,archivedBytes:0,bytes:0,skipped:3},/跳过 3 个/],
+    ['partly archived with errors',{errors:[{key:'PART',message:'传输中断'}]},/传输中断/],
+    ['no files archived after verification errors',{archived:0,archivedBytes:0,bytes:0,
+        errors:[{key:'FAIL',message:'校验失败'}]},/校验失败/],
+    ['stopped',{cancelled:true},/本次已归档/]
+]) {
+    test('terminal category summary closes within ten seconds: '+name,async t=>{
+        t.mock.timers.enable({apis:['setTimeout','setInterval']});
+        const state=archiveState(async()=>({...baseReport,...fields}));
+        const win=testWindow(), result=await archiveFromMenu(state,collection,win);
+        const card=state.archiveView;
+        assert.ok(card.root.parentElement); assert.equal(card.toggle.textContent,'关闭');
+        assert.match(card.stats.textContent,expected);
+        t.mock.timers.tick(10_000);
+        assert.equal(card.root.parentElement,null);
+        assert.equal(state.archiveView,null); assert.equal(state.archiveCards.size,0);
+        assert.equal(state.lastResult,result);
+    });
+}
+
+test('a manual close or a previous archive deadline cannot dismiss a later active transfer',async t=>{
     t.mock.timers.enable({apis:['setTimeout','setInterval']});
-    const win = testWindow();
-    const state = archiveState(async()=>baseReport);
+    const win=testWindow(), state=archiveState(async()=>baseReport);
     await archiveFromMenu(state,collection,win);
-    state.archiveView.toggle.events.click();
-    assert.equal(state.archiveView,null);
-    state.core.archiveCollection = async()=>({...baseReport,errors:[{key:'test',message:'校验失败'}]});
-    await archiveFromMenu(state,collection,win);
+    const first=state.archiveView;
+    first.toggle.events.click();
+    assert.equal(first.root.parentElement,null);
+    const gate=Promise.withResolvers();
+    state.core.archiveCollection=()=>gate.promise;
+    const later=archiveFromMenu(state,collection,win), card=state.archiveView;
     t.mock.timers.tick(30_000);
-    assert.match(state.archiveView.stats.textContent,/校验失败/);
-    assert.ok(state.archiveView.root.parentElement);
-    state.core.archiveCollection = async()=>{throw Error('授权已过期')};
-    await assert.rejects(archiveFromMenu(state,collection,win),/授权已过期/);
-    t.mock.timers.tick(30_000);
-    assert.match(state.archiveView.head.textContent,/归档失败/);
-    state.archiveView.toggle.events.click();
+    assert.equal(state.archiveView,card); assert.ok(card.root.parentElement);
+    gate.reject(Error('读取归档清单失败'));
+    await assert.rejects(later,/读取归档清单失败/);
+    assert.match(card.head.textContent,/归档失败/);
+    assert.match(card.stats.textContent,/读取归档清单失败/);
+    t.mock.timers.tick(10_000);
+    assert.equal(card.root.parentElement,null); assert.equal(state.archiveCards.size,0);
+});
+
+test('stopping during collection lookup leaves no live progress card',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win=testWindow(), state=archiveState(()=>assert.fail('Stopped job reached file operations'));
+    const job=archiveFromMenu(state,collection,win), card=state.archiveView;
+    state.enabled=false;
+    assert.equal((await job).cancelled,true);
+    t.mock.timers.tick(10_000);
+    assert.equal(card.root.parentElement,null);
     assert.equal(state.archiveView,null);
 });
 
@@ -131,23 +165,27 @@ test('FIFO confirms each distinct request once, keeps each result for 10s, survi
     assert.deepEqual(waiting.at(-1),['C']);
     assert.ok(firstCard.root.parentElement);
     assert.match(secondCard.waiting.textContent,/等待归档 1 个分类 · 分类C/);
+    t.mock.timers.tick(6_000);
     const failed = assert.rejects(second,/读取失败/);
     pending[1].reject(Error('读取失败'));
     await failed; await tick();
     assert.deepEqual(calls,[['A',false],['B',false],['C',true]]);
     assert.equal(state.activeArchive,third);
     assert.deepEqual(waiting.at(-1),[]);
-    t.mock.timers.tick(10_000);
+    t.mock.timers.tick(4_000);
     assert.equal(firstCard.root.parentElement,null);
     assert.ok(secondCard.root.parentElement);
     assert.match(secondCard.stats.textContent,/读取失败/);
     assert.ok(state.archiveView.root.parentElement);
+    t.mock.timers.tick(6_000);
+    assert.equal(secondCard.root.parentElement,null);
+    assert.ok(state.archiveView.root.parentElement);
+    assert.equal(state.archiveCards.size,1);
+    assert.equal(state.activeArchive,third);
     pending[2].resolve(baseReport);
     await third;
     assert.equal(state.activeArchive,null);
     t.mock.timers.tick(10_000);
-    assert.equal(state.archiveCards.size,1);
-    secondCard.toggle.events.click();
     assert.equal(state.archiveCards.size,0);
 });
 
@@ -169,6 +207,10 @@ test('deleted queued collections are skipped, and stopping cancels all waiting j
     assert.equal((await second).cancelled,true);
     await tick();
     assert.deepEqual(calls.map(call=>call.item.key),['A','NEXT']);
+    const skipped=[...state.archiveCards].find(card=>card.head.textContent.includes('已跳过'));
+    assert.ok(skipped?.root.parentElement);
+    t.mock.timers.tick(10_000);
+    assert.equal(skipped.root.parentElement,null); assert.ok(state.archiveView.root.parentElement);
     const shutdownWaiting = archiveFromMenu(state,collection,win,{restoredOnly:true});
     state.enabled=false;
     cancelWaitingArchives(state);
@@ -194,7 +236,11 @@ for (const thrown of [false,true]) {
             }
             return baseReport;
         });
-        state.connectionView={show(){offeredLogin++;}};
+        const loginPanel=win.document.createElementNS(null,'login');
+        state.connectionView={show(){
+            offeredLogin++;
+            if(!loginPanel.parentElement) win.document.documentElement.appendChild(loginPanel);
+        }};
         const a=archiveFromMenu(state,collection,win);
         const b=archiveFromMenu(state,next,win);
         if (thrown) await assert.rejects(a,/请登录/); else await a;
@@ -204,8 +250,11 @@ for (const thrown of [false,true]) {
         assert.equal(offeredLogin,1);
         assert.ok(!state.archiveView.waiting.hidden);
         assert.match(state.archiveView.waiting.textContent,/等待百度登录.*分类WAITS/);
-        t.mock.timers.tick(60_000);
+        t.mock.timers.tick(10_000);
         await tick();
+        assert.equal(state.archiveView,null); assert.equal(state.archiveCards.size,0);
+        assert.equal(loginPanel.parentElement,win.document.documentElement);
+        assert.equal(state.waitingArchives.length,1); assert.equal(state.archiveNeedsLogin,true);
         assert.equal(offeredLogin,1);
         assert.deepEqual(trace,['A']);
         assert.equal(archiveFromMenu(state,next,win),b);
@@ -236,7 +285,9 @@ test('missing CLI offers installation and preserves the waiting category until t
     await current; await tick();
     assert.deepEqual(trace,['A']); assert.equal(prompts[0].state,'cliRequired'); assert.equal(prompts[0].reason,'missing');
     assert.ok(state.archiveNeedsLogin); assert.equal(state.waitingArchives.length,1);
-    t.mock.timers.tick(60_000); await tick();
+    t.mock.timers.tick(10_000); await tick();
+    assert.equal(state.archiveView,null); assert.equal(state.archiveCards.size,0);
+    assert.equal(state.archiveNeedsLogin,true); assert.equal(state.waitingArchives.length,1);
     assert.deepEqual(trace,['A']); assert.equal(prompts.length,1);
     resumeArchiveQueue(state); await queued;
     assert.deepEqual(trace,['A','WAITINSTALL']);

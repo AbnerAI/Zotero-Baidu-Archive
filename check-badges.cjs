@@ -132,3 +132,101 @@ test('Windows badge counts mapped local-drive cloud size and does no IO on netwo
     assert.ok(!touched.some(p=>p.startsWith('\\\\')));
     await badge.close();
 });
+
+test('latest result keeps each failed PDF with its key and survives restart in the same collection', async () => {
+    const col = {libraryID: 1, key: 'MYCOL'};
+    const other = {libraryID: 1, key: 'OTHER'};
+    const files = new Map();
+    const env = {
+        core: {folder:'/profile', state:{entries:{}}}, formatSize, PathUtils:path,
+        IOUtils:{
+            exists:p=>files.has(p), readJSON:p=>structuredClone(files.get(p)),
+            writeJSON:(p,v)=>files.set(p,structuredClone(v))
+        },
+        Zotero:{
+            Libraries:{userLibraryID:1}, Attachments:{LINK_MODE_LINKED_FILE:2},
+            Items:{getByLibraryAndKeyAsync:async(lib,key)=>{
+                assert.equal(lib,1);
+                if (key === 'GONE') throw new Error('unavailable');
+                return {attachmentFilename:key+'.pdf'};
+            }},
+            DB:{queryAsync:async()=>[]}, Notifier:{registerObserver:()=>1,unregisterObserver(){}}
+        }
+    };
+    const b = new BaiduArchiveCollectionBadges(env);
+    await b.init();
+    await b.start(col);
+    assert.equal(b.latestResult(col),null);
+    const errors = Array.from({length:43}, (_,i)=>({key:'ITEM'+i,message:'远端校验失败'}));
+    errors[0].fileName = 'name-at-failure.pdf';
+    errors[42] = {key:'GONE',message:'文件已移走'};
+    const report = {archived:11,archivedBytes:2e9,bytes:3e9,alreadyArchived:13,shared:5,skipped:2,errors};
+    await b.finish(col,report);
+    const latest = b.latestResult(col);
+    assert.ok(latest.finishedAt > 0);
+    assert.deepEqual({...latest,errors:latest.errors.length,finishedAt:0}, {
+        finishedAt:0, restoredOnly:false, interrupted:false, archived:11, archivedBytes:2e9,
+        alreadyArchived:13, bytes:3e9, shared:5, skipped:2, failed:43, errors:43, fatalMessage:''
+    });
+    assert.deepEqual(latest.errors[0],{key:'ITEM0',fileName:'name-at-failure.pdf',message:'远端校验失败'});
+    assert.deepEqual(latest.errors[19],{key:'ITEM19',fileName:'ITEM19.pdf',message:'远端校验失败'});
+    assert.deepEqual(latest.errors[42],{key:'GONE',fileName:'',message:'文件已移走'});
+    latest.errors[0].key = 'EDITED-IN-VIEW';
+    errors[19].message = 'EDITED-IN-CALLER';
+    assert.equal(b.latestResult(col).errors[0].key,'ITEM0');
+    assert.equal(b.latestResult(col).errors[19].message,'远端校验失败');
+    const reboot = new BaiduArchiveCollectionBadges(env);
+    await reboot.init();
+    assert.deepEqual(reboot.latestResult(col),b.latestResult(col));
+    assert.equal(reboot.latestResult(other),null);
+    assert.equal(reboot.latestResult({libraryID:2,key:'MYCOL'}),null);
+    await reboot.start(col);
+    assert.equal(reboot.latestResult(col).failed,43);
+    await reboot.finish(col,{cancelled:true,archived:1,archivedBytes:37,errors:[]},{restoredOnly:true});
+    assert.equal(reboot.latestResult(col).interrupted,true);
+    assert.equal(reboot.latestResult(col).archived,1);
+    assert.equal(reboot.latestResult(col).restoredOnly,true);
+    assert.deepEqual(reboot.latestResult(col).errors,[]);
+    await reboot.finish(other,null,{error:new Error('附件目录不存在')});
+    assert.equal(reboot.latestResult(other).fatalMessage,'附件目录不存在');
+    assert.equal(reboot.latestResult(other).failed,0);
+    assert.equal(reboot._status('1/OTHER').state,'partial');
+    await reboot.start(col);
+    await reboot.finish(col,{archived:1});
+    assert.equal(reboot.latestResult(col).interrupted,false);
+    assert.equal(reboot.latestResult(other).fatalMessage,'附件目录不存在');
+    assert.doesNotMatch(JSON.stringify(files.get(b.path)),/ITEM19|name-at-failure/);
+    await b.close(); await reboot.close();
+});
+
+test('old collection records preserve their known counts without inventing attachment errors', async () => {
+    const col = {libraryID:1,key:'TEST'};
+    const b = new BaiduArchiveCollectionBadges({Zotero:{},core:{folder:'/profile'},PathUtils:path});
+    b.completed['1/TEST']={failed:43, skipped:4, shared:3, knownLocal:[]};
+    const old=b.latestResult(col);
+    assert.equal(old.legacy,true);
+    assert.equal(old.failed,43);
+    assert.equal(old.shared,3);
+    assert.equal(old.skipped,4);
+    assert.equal(old.finishedAt,null);
+    assert.equal(old.archived,null);
+    assert.deepEqual(old.errors,[]);
+    b.completed['1/TEST']={interrupted:true};
+    assert.equal(b.latestResult(col).interrupted,true);
+    b.running.add('1/TEST');
+    assert.equal(b.latestResult(col),null);
+    await b.close();
+});
+
+test('a classification scan failure still saves the finished operation and its errors', async () => {
+    const col={libraryID:1,key:'COL'};
+    let saved;
+    const b=new BaiduArchiveCollectionBadges({Zotero:{},core:{folder:'/profile'},PathUtils:path,
+        IOUtils:{writeJSON:(p,v)=>{ saved=structuredClone(v); }}});
+    b._scan=async()=>{ throw new Error('scan temporarily unavailable'); };
+    await b.start(col);
+    await assert.rejects(b.finish(col,{errors:[{key:'A1',message:'checksum mismatch'}]}), /scan temporarily/);
+    assert.equal(b.running.size,0);
+    assert.equal(saved.collections['1/COL'].lastResult.errors[0].message,'checksum mismatch');
+    await b.close();
+});

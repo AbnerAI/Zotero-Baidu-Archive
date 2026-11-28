@@ -17,9 +17,9 @@ flowchart TD
 
 ## 安装与连接
 
-**0.2.0 支持 Zotero 10.0.8 至 10.x**，适用于 Intel Mac、Apple Silicon Mac 和 Windows x64。Windows 的链接附件基目录须位于**本机固定 NTFS 磁盘**，目录路径应避开网络共享、目录联接和符号链接。
+**0.2.1 支持 Zotero 10.0.8 至 10.x**，适用于 Intel Mac、Apple Silicon Mac 和 Windows x64。Windows 的链接附件基目录须位于**本机固定 NTFS 磁盘**，目录路径应避开网络共享、目录联接和符号链接。
 
-1. 下载 `zotero-baidu-archive-0.2.0.xpi`。在 Zotero 的「工具 → 插件」中打开齿轮菜单，选择「从文件安装插件」。[下载最新发行版](https://github.com/AbnerAI/Zotero-Baidu-Archive/releases/latest)
+1. 下载 `zotero-baidu-archive-0.2.1.xpi`。在 Zotero 的「工具 → 插件」中打开齿轮菜单，选择「从文件安装插件」。[下载最新发行版](https://github.com/AbnerAI/Zotero-Baidu-Archive/releases/latest)
 2. 在「设置 → 高级 → 文件和文件夹」中设置**链接附件的基目录**。插件处理个人文献库中位于此目录内的外链 PDF。Zotero 自带创建链接附件的功能，无需安装 ZotFile。也可以使用 Attanger 整理附件，将它的目标文件夹设在基目录内即可。
 3. 打开「工具 → 连接百度网盘」。在 Mac 上，按百度官方说明安装与 Zotero 架构相符的工具，点击「重新检查」或「选择已安装的 bdpan」。在 Windows 上，点击「从百度下载 Windows 工具」，解压后点击「选择 bdpan.exe」选中程序。[百度官方安装说明](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/SKILL.md#安装)
 4. 点击「打开百度官方授权页」。在百度页面完成授权后，回到 Zotero 点击「我已完成授权，检查连接」。
@@ -38,7 +38,7 @@ flowchart TD
 | --- | --- |
 | 备份新论文，留在本机阅读 | 照常添加外链 PDF。新增或经 Zotero 修改的附件会进入自动备份队列。首次备份会从百度回读文件并校验内容。 |
 | 为旧分类释放空间 | 右键分类，选择「归档到百度网盘并释放本地空间」。范围包括子分类。仍被其他在用分类共用的 PDF 会保留在本机，已经仅存云端的附件会跳过。 |
-| 连续归档几个分类 | 逐个右键提交。插件按顺序处理，轮到时重新核对分类成员和共享关系。成功提示 10 秒后关闭，有失败项时会保留错误信息。退出 Zotero 会清空等待队列。 |
+| 连续归档几个分类 | 逐个右键提交。插件按顺序处理，轮到时重新核对分类成员和共享关系。归档结束 10 秒后结果卡会自动关闭，包括部分成功或失败的情况。右键该分类，选择「查看分类归档明细」可回看最近一次的结果和失败原因。退出 Zotero 会清空等待队列。 |
 | 重读云端论文 | 双击原文献或原附件。插件取回 PDF、校验内容，再交给 Zotero 阅读器打开。 |
 | 读完后再次释放空间 | 右键分类，选「再次归档已取回的附件」。这样可以保留该分类后来新增的本地 PDF。 |
 
@@ -76,7 +76,7 @@ node --test check-*.cjs
 python3 build.py
 ```
 
-安装包生成在 `dist/zotero-baidu-archive-0.2.0.xpi`。构建脚本会输出 SHA-256，相同源码生成字节一致的 XPI。
+安装包生成在 `dist/zotero-baidu-archive-0.2.1.xpi`。构建脚本会输出 SHA-256，相同源码生成字节一致的 XPI。
 
 已在 Intel Mac 的 Zotero 10.0.9 上通过两个独立配置完成换机测试，核对了混合分类、笔记正文、高亮位置和笔记内嵌图片的原始字节。仓库另提供 Windows x64 和 Apple Silicon 的原生兼容性测试任务，执行结果随各次提交记录。[兼容性测试配置](.github/workflows/compatibility.yml)
 

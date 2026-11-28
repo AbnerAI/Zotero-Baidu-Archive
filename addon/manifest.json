@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "百度网盘附件归档",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "备份外链 PDF，按 Zotero 分类释放本地空间，并在打开附件时恢复。",
   "author": "Zotero Baidu Archive contributors",
   "applications": {

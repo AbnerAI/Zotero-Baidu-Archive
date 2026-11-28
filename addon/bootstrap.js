@@ -438,16 +438,18 @@ async function runArchiveJob(state, job) {
   state.archiveView = activity;
   state.lastResult = null;
   updateArchiveQueue(state);
-  let started = false;
+  const finish = (headline, message) => activity.finish(headline, message, {autoClose:true});
   try {
     const live = await Zotero.Collections.getByLibraryAndKeyAsync(collection.libraryID, collection.key);
     if (!live || live.deleted || live.id !== collection.id) {
-      activity.finish('已跳过 · '+collection.name, '排队期间分类已被移除。', {autoClose:true});
+      finish('已跳过 · '+collection.name, '排队期间分类已被移除。');
       return {cancelled:true};
     }
     collection = live;
-    if (!state.enabled) return {cancelled:true};
-    started = true;
+    if (!state.enabled) {
+      finish('归档已停止 · '+collection.name, '此分类的归档已停止。');
+      return {cancelled:true};
+    }
     await updateDisplay(() => state.badges.start(collection));
     let released = 0;
     const report = await state.core.archiveCollection(collection, update => {
@@ -458,8 +460,6 @@ async function runArchiveJob(state, job) {
       }
     }, options);
     state.lastResult = report;
-    await updateDisplay(() => state.badges.finish(collection, report.cancelled ? null : report, options));
-    void updateDisplay(() => state.column.refresh());
     const lines = [
       `本次已归档 ${formatSize(report.archivedBytes)}（${report.archived} 个文件）`,
       `原已仅云端 ${report.alreadyArchived || 0} 个，共用保留 ${report.shared} 个，跳过 ${report.skipped} 个`,
@@ -467,21 +467,22 @@ async function runArchiveJob(state, job) {
     ];
     if (Number.isFinite(report.observedFreeBytes)) lines.push(`实测可用空间变化 ${formatSize(report.observedFreeBytes)}`);
     if (report.errors.length) {
-      lines.push(`失败 ${report.errors.length} 个。首个错误：${report.errors[0].message}`);
+      lines.push(`失败 ${report.errors.length} 个。首个错误：${report.errors[0].message}`, '可在分类右键菜单的「查看分类归档明细」中查看错误。');
       for (const failure of report.errors) Zotero.logError(new Error(`${failure.key} ${failure.message}`));
     }
     const headline = report.cancelled ? '归档已停止' : report.errors.length || report.skipped ? '部分归档' : '归档完成';
     const setup = report.requiredCLI || (report.needsAuthorization ? {state:'login'} : null);
     if (setup) lines.push('恢复百度网盘连接后，队列中的其他分类会继续。本分类可在右键菜单中重试。');
-    activity.finish(headline+' · '+collection.name,
-      lines.join('\n'), {autoClose: report.errors.length === 0});
+    finish(headline+' · '+collection.name, lines.join('\n'));
     if (setup) pauseArchivesForLogin(state, win, setup);
+    await updateDisplay(() => state.badges.finish(collection, report, options));
+    void updateDisplay(() => state.column.refresh());
     return report;
   } catch (error) {
-    if (started) await updateDisplay(() => state.badges.finish(collection, null, options));
-    activity.finish('归档失败 · '+collection.name, readableError(error));
+    finish('归档失败 · '+collection.name, readableError(error) + '\n可在分类右键菜单的「查看分类归档明细」中回看。');
     const setup = connectionNeeded(error);
     if (setup) pauseArchivesForLogin(state, win, setup);
+    await updateDisplay(() => state.badges.finish(collection, null, {...options,error}));
     throw error;
   }
 }
@@ -576,7 +577,7 @@ async function startup({ id, rootURI }) {
         context.setVisible(Boolean(selectedCollection(context)));
       },
       onCommand(event, context) {
-        showBaiduArchiveDetails(event.target.ownerGlobal, state.core, selectedCollection(context)).catch(Zotero.logError);
+        showBaiduArchiveDetails(event.target.ownerGlobal, state.core, selectedCollection(context), state.badges).catch(Zotero.logError);
       }
     }]
   });

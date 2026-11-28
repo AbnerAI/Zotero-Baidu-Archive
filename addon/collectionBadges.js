@@ -158,24 +158,70 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
         return Boolean(this.completed[key] || this.groups.get(key)?.history);
     }
 
-    finish(collection, report, {restoredOnly = false} = {}) {
+    latestResult(collection) {
+        const prior = this.completed[this._key(collection)];
+        if (!prior) return null;
+        if (prior.lastResult) {
+            const result = prior.lastResult;
+            return {...result, errors: result.errors.map(error => ({...error}))};
+        }
+        // Earlier releases saved aggregate counts only. A newly started collection
+        // can also have an interrupted marker before its first result exists.
+        if (prior.failed === undefined && (!prior.interrupted || this.running.has(this._key(collection)))) return null;
+        return {
+            legacy: true, finishedAt: null, restoredOnly: null, interrupted: Boolean(prior.interrupted),
+            archived: null, archivedBytes: null, alreadyArchived: null, bytes: null,
+            failed: prior.failed || 0, shared: prior.shared || 0, skipped: prior.skipped || 0,
+            errors: [], fatalMessage: ""
+        };
+    }
+
+    async _result(collection, report, restoredOnly, error) {
+        const errors = [];
+        for (const failure of report?.errors || []) {
+            const key = failure.key || "";
+            let fileName = failure.fileName || "";
+            if (key && !fileName && this.Z.Items) {
+                try {
+                    const item = await this.Z.Items.getByLibraryAndKeyAsync(collection.libraryID, key);
+                    fileName = item?.attachmentFilename || "";
+                } catch (_) {
+                    // A removed or unreadable item still has a useful key and error message.
+                }
+            }
+            errors.push({key, fileName, message: failure.message});
+        }
+        return {
+            finishedAt: Date.now(), restoredOnly, interrupted: !report || Boolean(report.cancelled),
+            archived: report?.archived || 0, archivedBytes: report?.archivedBytes || 0,
+            alreadyArchived: report?.alreadyArchived || 0, bytes: report?.bytes || 0,
+            shared: report?.shared || 0, skipped: report?.skipped || 0,
+            failed: errors.length, errors, fatalMessage: error ? String(error.message || error) : ""
+        };
+    }
+
+    finish(collection, report, {restoredOnly = false, error} = {}) {
         const key = this._key(collection);
         return this._serial(async () => {
             try {
-                // Query before releasing the running flag, including an all-shared
-                // collection that has never had a cloud-only attachment.
-                await this._scan();
                 const previous = this.completed[key] || {};
-                // Selective re-archive never approves newly imported local PDFs.
-                const observed = this.groups.get(key)?.other || [];
-                const complete = report && !report.errors?.length && !report.skipped;
-                const knownLocal = !restoredOnly && complete ? Array.from(observed) : previous.knownLocal || [];
-                this.completed[key] = {
-                    interrupted: !report,
-                    failed: report?.errors?.length || 0, skipped: report?.skipped || 0,
-                    shared: restoredOnly ? previous.shared || report?.shared || 0 : report?.shared || 0, knownLocal
-                };
-                await this._save();
+                const result = await this._result(collection, report, restoredOnly, error);
+                let knownLocal = previous.knownLocal || [];
+                try {
+                    // Keep the running flag during the scan so it includes all-shared collections.
+                    await this._scan();
+                    if (!restoredOnly && !result.interrupted && !result.failed && !result.skipped) {
+                        knownLocal = Array.from(this.groups.get(key)?.other || []);
+                    }
+                } finally {
+                    // A badge refresh can fail independently of the archive. Retain the result either way.
+                    this.completed[key] = {
+                        interrupted: result.interrupted, failed: result.failed, skipped: result.skipped,
+                        shared: restoredOnly ? previous.shared || result.shared : result.shared,
+                        knownLocal, lastResult: result
+                    };
+                    await this._save();
+                }
             } finally {
                 this.running.delete(key);
                 this._paintAll();

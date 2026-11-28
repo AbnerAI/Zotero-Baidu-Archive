@@ -157,7 +157,7 @@ globalThis.BaiduTransferView = class BaiduTransferView {
   }
 };
 
-globalThis.showBaiduArchiveDetails = async function(win, core, collection) {
+globalThis.showBaiduArchiveDetails = async function(win, core, collection, badges) {
   if (!collection) return;
   const doc = win.document;
   const existing = doc.getElementById('baidu-archive-file-details');
@@ -180,7 +180,34 @@ globalThis.showBaiduArchiveDetails = async function(win, core, collection) {
   summary.setAttribute('role','status');
   const list = element('div');
   list.style.cssText = 'max-height:53vh;overflow:auto;';
-  dialog.append(head,summary,list);
+  const recent = element('section');
+  const renderResult = result => {
+    if (!result) return;
+    const when = result.finishedAt ? ' · ' + new Date(result.finishedAt).toLocaleString() : '';
+    const counters = [['已归档',result.archived],['原已仅云端',result.alreadyArchived],
+      ['共用保留',result.shared],['跳过',result.skipped],['失败',result.failed]];
+    const counts = counters.filter(([,count]) => Number.isFinite(count)).map(([label,count]) => label+' '+count);
+    const kind = result.restoredOnly ? '最近一次再次归档' : '最近一次归档';
+    recent.replaceChildren(element('strong',kind + (result.interrupted ? '（已中断）' : '') + when));
+    if (!result.fatalMessage && counts.length) recent.appendChild(element('p',counts.join(' · ')));
+    if (result.fatalMessage) recent.appendChild(element('p',result.fatalMessage));
+    if (result.errors.length) {
+      const errors = element('details');
+      errors.appendChild(element('summary','查看失败原因（' + result.errors.length + '）'));
+      const items = element('ul');
+      items.style.cssText = 'max-height:20vh;overflow:auto;overflow-wrap:anywhere;';
+      for (const failure of result.errors) {
+        const label = [failure.fileName,failure.key].filter(Boolean).join(' · ');
+        items.appendChild(element('li',[label,failure.message].filter(Boolean).join(' — ')));
+      }
+      errors.appendChild(items);
+      recent.appendChild(errors);
+    } else if (result.legacy && result.failed) {
+      recent.appendChild(element('p','此轮使用旧版插件，记录中只有失败数量。'));
+    }
+  };
+  renderResult(badges?.latestResult(collection));
+  dialog.append(head,recent,summary,list);
   doc.documentElement.appendChild(dialog);
   dialog.addEventListener('close',() => dialog.remove(), {once:true});
   dialog.showModal();
