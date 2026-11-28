@@ -1,0 +1,266 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const vm = require('node:vm');
+require('./addon/progress.js');
+const library = new Map();
+const {archiveFromMenu, formatSize, cancelWaitingArchives, resumeArchiveQueue} = vm.runInNewContext(
+    readFileSync(require.resolve('./addon/bootstrap.js'), 'utf8') + '\n;({archiveFromMenu,formatSize,cancelWaitingArchives,resumeArchiveQueue})',
+    {BaiduTransferView, Zotero:{logError(){},Collections:{getByLibraryAndKeyAsync:async (_library,key)=>library.get(key)}}}
+);
+
+function testWindow() {
+    class Element {
+        children = [];
+        style = {};
+        events = {};
+        constructor(tag) { this.tag = tag; }
+        appendChild(node) { node.parentElement = this; this.children.push(node); }
+        remove() {
+            if (!this.parentElement) return;
+            this.parentElement.children = this.parentElement.children.filter(node => node !== this);
+            this.parentElement = null;
+        }
+        querySelector(tag) { return this.children.find(node => node.tag === tag); }
+        addEventListener(type, fn) { this.events[type] = fn; }
+        setAttribute() {}
+        removeAttribute() {}
+    }
+    const root = new Element('window');
+    return {document:{documentElement:root, createElementNS:(_ns,tag)=>new Element(tag),
+        getElementById:id=>root.children.find(node=>node.id===id)},
+        confirm:()=>true, setTimeout, clearTimeout, setInterval, clearInterval};
+}
+
+function archiveState(process) {
+    return {enabled:true, waitingArchives:[], archiveCards:new Set(), badges:{start(){},finish(){},setWaiting(){}}, column:{refresh(){}},
+        core:{archiveCollection:process}};
+}
+const collection = {id:1,key:'A',libraryID:1,name:'测试分类'};
+library.set(collection.key,collection);
+const baseReport = {archived:1, archivedBytes:20_000_000, bytes:19_000_000,
+    alreadyArchived:1, shared:1, skipped:0, errors:[]};
+
+test('archive stays visible throughout a long transfer, shows verified MB, and closes 10s after completion', async t => {
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win = testWindow();
+    const gate = Promise.withResolvers();
+    const state = archiveState(async (_collection, update) => {
+        update({stage:'upload', total:4, archivedBytes:20_000_000, releasedBytes:19_000_000});
+        return gate.promise;
+    });
+    const job = archiveFromMenu(state,collection,win);
+    await new Promise(resolve=>setImmediate(resolve));
+    const card = state.archiveView;
+    assert.match(card.stats.textContent,/本次已归档 20 MB · 已释放 19 MB/);
+    t.mock.timers.tick(30_000);
+    assert.ok(card.root.parentElement);
+    gate.resolve({...baseReport,skipped:1});
+    await job;
+    assert.equal(card.head.textContent,'部分归档 · 测试分类');
+    assert.match(card.stats.textContent,/本次已归档 20 MB（1 个文件）/);
+    assert.match(card.stats.textContent,/占用 19 MB/);
+    t.mock.timers.tick(9999);
+    assert.ok(card.root.parentElement);
+    t.mock.timers.tick(1);
+    assert.equal(card.root.parentElement,null);
+    assert.equal(state.archiveView,null);
+});
+
+test('a completed archive can be closed early, and its timer cannot dismiss a subsequent failure',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win = testWindow();
+    const state = archiveState(async()=>baseReport);
+    await archiveFromMenu(state,collection,win);
+    state.archiveView.toggle.events.click();
+    assert.equal(state.archiveView,null);
+    state.core.archiveCollection = async()=>({...baseReport,errors:[{key:'test',message:'校验失败'}]});
+    await archiveFromMenu(state,collection,win);
+    t.mock.timers.tick(30_000);
+    assert.match(state.archiveView.stats.textContent,/校验失败/);
+    assert.ok(state.archiveView.root.parentElement);
+    state.core.archiveCollection = async()=>{throw Error('授权已过期')};
+    await assert.rejects(archiveFromMenu(state,collection,win),/授权已过期/);
+    t.mock.timers.tick(30_000);
+    assert.match(state.archiveView.head.textContent,/归档失败/);
+    state.archiveView.toggle.events.click();
+    assert.equal(state.archiveView,null);
+});
+
+test('decimal size labels switch units at KB, MB and GB thresholds',()=>{
+    const expected = [[0,'0 B'],[999,'999 B'],[1000,'1 KB'],[1_000_000,'1 MB'],
+        [20_000_000,'20 MB'],[1_000_000_000,'1 GB'],[2_000_000_000,'2 GB'],[2_500_000_000,'2.5 GB']];
+    for (const [bytes, label] of expected) assert.equal(formatSize(bytes),label);
+});
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function collect(key, id) {
+    const item = {key,id,libraryID:1,name:'分类'+key};
+    library.set(key,item);
+    return item;
+}
+
+test('FIFO confirms each distinct request once, keeps each result for 10s, survives a job failure, and preserves scope',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win = testWindow(), confirmations = [];
+    win.confirm = prompt => { confirmations.push(prompt); return true; };
+    const b = collect('B',2), c = collect('C',3);
+    const pending = [], calls = [], waiting = [];
+    const state = archiveState((item,_progress,options)=>{
+        calls.push([item.key,options.restoredOnly]);
+        const gate = Promise.withResolvers(); pending.push(gate);
+        return gate.promise;
+    });
+    state.badges.setWaiting = collections => waiting.push(Array.from(collections,item=>item.key));
+    const first = archiveFromMenu(state,collection,win);
+    const second = archiveFromMenu(state,b,win);
+    assert.equal(archiveFromMenu(state,{...b},win),second);
+    assert.equal(archiveFromMenu(state,collection,win),first);
+    const third = archiveFromMenu(state,c,win,{restoredOnly:true});
+    const firstCard = state.archiveView;
+    assert.match(firstCard.waiting.textContent,/等待归档 2 个分类 · 分类B、分类C/);
+    assert.equal(confirmations.length,3);
+    assert.match(confirmations[2],/仅重新归档/);
+    await tick();
+    assert.deepEqual(calls,[['A',false]]);
+    pending[0].resolve(baseReport);
+    await first; await tick();
+    const secondCard = state.archiveView;
+    assert.equal(state.activeArchive,second);
+    assert.deepEqual(calls,[['A',false],['B',false]]);
+    assert.deepEqual(waiting.at(-1),['C']);
+    assert.ok(firstCard.root.parentElement);
+    assert.match(secondCard.waiting.textContent,/等待归档 1 个分类 · 分类C/);
+    const failed = assert.rejects(second,/读取失败/);
+    pending[1].reject(Error('读取失败'));
+    await failed; await tick();
+    assert.deepEqual(calls,[['A',false],['B',false],['C',true]]);
+    assert.equal(state.activeArchive,third);
+    assert.deepEqual(waiting.at(-1),[]);
+    t.mock.timers.tick(10_000);
+    assert.equal(firstCard.root.parentElement,null);
+    assert.ok(secondCard.root.parentElement);
+    assert.match(secondCard.stats.textContent,/读取失败/);
+    assert.ok(state.archiveView.root.parentElement);
+    pending[2].resolve(baseReport);
+    await third;
+    assert.equal(state.activeArchive,null);
+    t.mock.timers.tick(10_000);
+    assert.equal(state.archiveCards.size,1);
+    secondCard.toggle.events.click();
+    assert.equal(state.archiveCards.size,0);
+});
+
+test('deleted queued collections are skipped, and stopping cancels all waiting jobs without starting them',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win = testWindow(), removed = collect('REMOVED',7), keep = collect('NEXT',8);
+    const gates = [], calls = [];
+    const state = archiveState((item,_progress,options)=>{
+        const gate=Promise.withResolvers(); gates.push(gate); calls.push({item,options});
+        return gate.promise;
+    });
+    const first = archiveFromMenu(state,collection,win);
+    const second = archiveFromMenu(state,removed,win);
+    const third = archiveFromMenu(state,keep,win);
+    library.delete(removed.key);
+    await tick();
+    gates[0].resolve(baseReport);
+    await first;
+    assert.equal((await second).cancelled,true);
+    await tick();
+    assert.deepEqual(calls.map(call=>call.item.key),['A','NEXT']);
+    const shutdownWaiting = archiveFromMenu(state,collection,win,{restoredOnly:true});
+    state.enabled=false;
+    cancelWaitingArchives(state);
+    assert.equal((await shutdownWaiting).cancelled,true);
+    assert.equal(calls[1].options.shouldStop(),true);
+    gates[1].resolve({...baseReport,cancelled:true});
+    await third;
+    assert.equal(state.activeArchive,null);
+    assert.deepEqual(calls.map(call=>call.item.key),['A','NEXT']);
+    for(const card of state.archiveCards) card.destroy();
+});
+
+for (const thrown of [false,true]) {
+    test('authentication loss preserves waiting jobs and login resumes FIFO once; thrown='+thrown,async t=>{
+        t.mock.timers.enable({apis:['setTimeout','setInterval']});
+        const win = testWindow(), next=collect('WAITS',10), last=collect('LATER',11), trace=[];
+        let offeredLogin=0;
+        const state = archiveState(async item=>{
+            trace.push(item.key);
+            if (item===collection) {
+                if (thrown) throw Object.assign(Error('请登录'),{code:'BAIDU_AUTH_REQUIRED'});
+                return {...baseReport,needsAuthorization:true,errors:[{key:'A',message:'请登录'}]};
+            }
+            return baseReport;
+        });
+        state.connectionView={show(){offeredLogin++;}};
+        const a=archiveFromMenu(state,collection,win);
+        const b=archiveFromMenu(state,next,win);
+        if (thrown) await assert.rejects(a,/请登录/); else await a;
+        assert.deepEqual(trace,['A']);
+        assert.equal(state.archiveNeedsLogin,true);
+        assert.equal(state.activeArchive,null);
+        assert.equal(offeredLogin,1);
+        assert.ok(!state.archiveView.waiting.hidden);
+        assert.match(state.archiveView.waiting.textContent,/等待百度登录.*分类WAITS/);
+        t.mock.timers.tick(60_000);
+        await tick();
+        assert.equal(offeredLogin,1);
+        assert.deepEqual(trace,['A']);
+        assert.equal(archiveFromMenu(state,next,win),b);
+        const c=archiveFromMenu(state,last,win);
+        assert.equal(offeredLogin,3); // Each explicit user action may reopen the login panel.
+        assert.equal(state.waitingArchives.length,2);
+        assert.deepEqual(trace,['A']);
+        resumeArchiveQueue(state);
+        resumeArchiveQueue(state);
+        await Promise.all([b,c]);
+        assert.deepEqual(trace,['A','WAITS','LATER']);
+        assert.equal(state.archiveNeedsLogin,false);
+        assert.equal(state.activeArchive,null);
+        for (const card of state.archiveCards) card.destroy();
+    });
+}
+
+test('missing CLI offers installation and preserves the waiting category until the connection is ready',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win=testWindow(), next=collect('WAITINSTALL',43), trace=[], prompts=[];
+    const cli={state:'cliRequired',reason:'missing',message:'尚未安装 bdpan。'};
+    const state=archiveState(async item=>{
+        trace.push(item.key);
+        return item===collection ? {...baseReport,archived:0,errors:[{key:'A',message:cli.message}],requiredCLI:cli} : baseReport;
+    });
+    state.connectionView={show(_win,status){ prompts.push(status); }};
+    const current=archiveFromMenu(state,collection,win), queued=archiveFromMenu(state,next,win);
+    await current; await tick();
+    assert.deepEqual(trace,['A']); assert.equal(prompts[0].state,'cliRequired'); assert.equal(prompts[0].reason,'missing');
+    assert.ok(state.archiveNeedsLogin); assert.equal(state.waitingArchives.length,1);
+    t.mock.timers.tick(60_000); await tick();
+    assert.deepEqual(trace,['A']); assert.equal(prompts.length,1);
+    resumeArchiveQueue(state); await queued;
+    assert.deepEqual(trace,['A','WAITINSTALL']);
+    for(const card of state.archiveCards) card.destroy();
+});
+
+test('automatic backup retains its pending PDF until an installed CLI can resume the queue',async()=>{
+    const item={id:7,key:'FILE',libraryID:1,attachmentLinkMode:2,isAttachment:()=>true,isPDFAttachment:()=>true};
+    let stored='["FILE"]', attempts=0, timerCalls=0;
+    const prompts=[];
+    const {backupQueue}=vm.runInNewContext(readFileSync(require.resolve('./addon/bootstrap.js'),'utf8')+'\n;({backupQueue})',{
+        Services:{prefs:{getStringPref:()=>stored,setStringPref:(_k,list)=>{stored=list;}}},
+        Zotero:{logError(){},Libraries:{userLibraryID:1},Attachments:{LINK_MODE_LINKED_FILE:2},
+            Items:{getByLibraryAndKeyAsync:async()=>item}},
+        clearTimeout(){},setTimeout(){timerCalls++;return 1;}
+    });
+    const queue=backupQueue({async backupItem(){
+        attempts++;
+        if(attempts===1) throw Object.assign(Error('需安装官方 CLI'),{code:'BAIDU_CLI_REQUIRED',reason:'missing'});
+        return {status:'uploaded'};
+    }},()=>{},status=>prompts.push(status));
+    await queue.flush();
+    assert.equal(prompts.length,1); assert.equal(prompts[0].state,'cliRequired'); assert.equal(prompts[0].reason,'missing');
+    assert.equal(stored,'["FILE"]'); assert.equal(timerCalls,1);
+    await queue.resume();
+    assert.equal(attempts,2); assert.equal(stored,'[]'); await queue.stop();
+});

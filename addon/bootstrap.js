@@ -1,0 +1,519 @@
+/* global BaiduArchiveCore, BaiduArchiveBackend, BaiduArchiveCollectionBadges, BaiduArchiveStatusColumn, BaiduTransferView, showBaiduArchiveDetails, Zotero, Services, IOUtils, PathUtils */
+'use strict';
+
+const TITLE = '百度网盘附件归档';
+const MENU_ID = 'baidu-archive-collection';
+const QUEUE_PREF = 'extensions.baidu-archive.pendingBackups';
+const SETUP_PREF = 'extensions.baidu-archive.connectionIntroSeen';
+const byteCountFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+let runtime;
+
+function formatSize(bytes) {
+  const abs = Math.abs(bytes);
+  const unit = abs >= 1e9 ? ['GB', 1e9]
+    : abs >= 1e6 ? ['MB', 1e6]
+    : abs >= 1e3 ? ['KB', 1e3] : ['B', 1];
+  return `${byteCountFormat.format(bytes / unit[1])} ${unit[0]}`;
+}
+
+function progress(win, headline, message) {
+  const box = new Zotero.ProgressWindow({ window: win });
+  box.changeHeadline(headline);
+  // addLines treats the supplied message as text, including user filenames and errors.
+  box.addLines(message, '');
+  box.show();
+  return box;
+}
+
+function readableError(error) {
+  return error?.message || String(error);
+}
+
+async function updateDisplay(action) {
+  try { await action(); }
+  catch (error) { Zotero.logError(error); }
+}
+
+function reportError(win, title, error) {
+  Zotero.logError(error);
+  const box = progress(win, title, readableError(error));
+  box.startCloseTimer(12000);
+}
+
+function activeLinkedPDF(item) {
+  return item && !item.deleted && item.libraryID === Zotero.Libraries.userLibraryID
+    && item.isAttachment() && item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE
+    && (item.isPDFAttachment() || /\.pdf$/i.test(item.attachmentPath || ''));
+}
+
+function connectionNeeded(error) {
+  if (error?.code === 'BAIDU_CLI_REQUIRED') {
+    return {state:'cliRequired', reason:error.reason, message:error.message};
+  }
+  return error?.code === 'BAIDU_AUTH_REQUIRED' ? {state:'login'} : null;
+}
+
+// Keep unprocessed events across restart without scanning existing libraries on installation.
+function backupQueue(core, onBackedUp, onLoginNeeded) {
+  const pending = new Map();
+  const keys = JSON.parse(Services.prefs.getStringPref(QUEUE_PREF, '[]'));
+  for (const key of keys) pending.set(key, 0);
+  let timeout;
+  let running;
+  let stopped = false;
+  let lastError = '';
+  let awaitingLogin = false;
+  function persist() {
+    Services.prefs.setStringPref(QUEUE_PREF, JSON.stringify([...pending.keys()]));
+  }
+  function schedule(delay) {
+    if (stopped || awaitingLogin || !pending.size) return;
+    clearTimeout(timeout);
+    timeout = setTimeout(() => void flush().catch(Zotero.logError), delay);
+  }
+  async function process() {
+    for (const [key, revision] of [...pending]) {
+      if (stopped) break;
+      try {
+        const item = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, key);
+        if (activeLinkedPDF(item)) {
+          const result = await core.backupItem(item);
+          if (result?.status === 'uploaded' || result?.status === 'relinked') {
+            void updateDisplay(() => onBackedUp(item, result.status));
+          }
+        }
+        if (pending.get(key) === revision) {
+          pending.delete(key);
+          persist();
+        }
+      }
+      catch (error) {
+        const setup = connectionNeeded(error);
+        if (setup) {
+          awaitingLogin = true;
+          onLoginNeeded(setup);
+          break;
+        }
+        const message = readableError(error);
+        if (message !== lastError) {
+          lastError = message;
+          const win = Zotero.getMainWindow();
+          if (win) reportError(win, '自动备份待重试，本地原件已保留', error);
+          else Zotero.logError(error);
+        }
+      }
+    }
+    if (!pending.size) lastError = '';
+  }
+  function flush() {
+    if (!running) {
+      clearTimeout(timeout);
+      running = process().finally(() => {
+        running = undefined;
+        schedule(60000);
+      });
+    }
+    return running;
+  }
+  if (pending.size) schedule(1800);
+  return {
+    async notify(event, type, ids) {
+      if (stopped || type !== 'item' || !['add', 'modify'].includes(event)) return;
+      const items = await Zotero.Items.getAsync(ids);
+      if (stopped) return;
+      let queued = false;
+      for (const item of items) {
+        if (!activeLinkedPDF(item)) continue;
+        pending.set(item.key, (pending.get(item.key) || 0) + 1);
+        queued = true;
+      }
+      if (queued) {
+        persist();
+        schedule(1800);
+      }
+    },
+    flush,
+    resume() {
+      awaitingLogin = false;
+      // A prior flush may still be finishing while an existing login is detected.
+      return Promise.resolve(running).then(() => pending.size && !stopped ? flush() : undefined);
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timeout);
+      return running;
+    }
+  };
+}
+
+function attachWindow(state, win) {
+  const pane = win.ZoteroPane;
+  if (!pane || state.windows.has(win)) return;
+  void updateDisplay(() => state.badges.attach(win));
+  void updateDisplay(() => state.column.attach(win));
+  const previous = pane.viewAttachment;
+  const toolsPopup = win.document.getElementById('menu_ToolsPopup');
+  const connectItem = toolsPopup && win.document.createXULElement('menuitem');
+  const openConnection = () => {
+    if (state.enabled) void updateDisplay(() => state.connectionView.show(win));
+  };
+  if (connectItem) {
+    // macOS can dispatch command after popuphidden. Keep this command listener
+    // and its node alive until this window closes or the plugin is disabled.
+    connectItem.id = 'baidu-archive-connection-menu';
+    connectItem.setAttribute('label', '连接百度网盘…');
+    connectItem.addEventListener('command', openConnection);
+    toolsPopup.appendChild(connectItem);
+  }
+  async function viewAttachment(ids, ...args) {
+    if (!state.enabled) return previous.call(this, ids, ...args);
+    const held = [];
+    try {
+      for (const id of Array.isArray(ids) ? ids : [ids]) {
+        const item = await Zotero.Items.getAsync(id);
+        if (!activeLinkedPDF(item)) continue;
+        held.push(item.id);
+        const holds = state.env.openingItems.get(item.id) || 0;
+        state.env.openingItems.set(item.id, holds + 1);
+        let view;
+        try {
+          const restored = await state.core.ensureLocal(item, update => {
+            if (!view) {
+              view = new BaiduTransferView(win, '从百度网盘恢复 PDF', formatSize);
+              state.restoreViews.add(view);
+            }
+            view.update(update);
+          });
+          if (restored) {
+            void updateDisplay(() => state.column.refresh());
+            await updateDisplay(() => state.badges.restore(item));
+            if (view) view.finish('PDF 已恢复', '已通过完整校验，正在打开原附件。');
+          }
+        }
+        catch (error) {
+          if (view) view.finish('附件恢复失败', readableError(error));
+          else reportError(win, '附件恢复失败', error);
+          const setup = connectionNeeded(error);
+          if (setup) void updateDisplay(() => state.connectionView.show(win, setup));
+          return;
+        }
+        finally {
+          if (view) win.setTimeout(() => {
+            if (state.restoreViews.delete(view)) view.destroy();
+          }, 10000);
+        }
+      }
+      return await previous.call(this, ids, ...args);
+    }
+    finally {
+      for (const id of held) {
+        const holds = state.env.openingItems.get(id);
+        if (holds === 1) state.env.openingItems.delete(id);
+        else state.env.openingItems.set(id, holds - 1);
+      }
+    }
+  }
+  if (typeof previous === 'function') pane.viewAttachment = viewAttachment;
+  state.windows.set(win, () => {
+    connectItem?.removeEventListener('command', openConnection);
+    connectItem?.remove();
+    if (pane.viewAttachment === viewAttachment) pane.viewAttachment = previous;
+  });
+  if (!state.checkedSetup && !Services.prefs.getBoolPref(SETUP_PREF,false)) {
+    state.checkedSetup = true;
+    void updateDisplay(async () => {
+      const status = await state.connection.status();
+      if (!state.enabled) return;
+      if (status.state === 'login' || status.state === 'cliRequired') {
+        const target = win.closed ? Zotero.getMainWindow() : win;
+        if (!target) return;
+        await state.connectionView.show(target, status, {invite:true});
+      }
+      if (['cliRequired','login','ready'].includes(status.state)) Services.prefs.setBoolPref(SETUP_PREF,true);
+    });
+  }
+}
+
+function selectedCollection(context) {
+  const rows = context.collectionTreeRows;
+  if (rows.length !== 1 || !rows[0].isCollection()) return null;
+  const collection = rows[0].ref;
+  return collection.libraryID === Zotero.Libraries.userLibraryID ? collection : null;
+}
+
+function matchingArchive(state, collection, restoredOnly) {
+  if (!collection) return null;
+  return [state.currentArchiveJob, ...state.waitingArchives].find(job => job
+    && job.collection.libraryID === collection.libraryID && job.collection.key === collection.key
+    && job.restoredOnly === Boolean(restoredOnly));
+}
+
+function updateArchiveQueue(state) {
+  const collections = state.waitingArchives.map(job => job.collection);
+  const waitingForLogin = state.archiveNeedsLogin && state.archiveSetup?.state !== 'cliRequired';
+  state.badges.setWaiting(collections, waitingForLogin);
+  state.archiveView?.setWaiting(collections, waitingForLogin);
+}
+
+function pauseArchivesForLogin(state, win, setup) {
+  if (!state.enabled) return;
+  state.archiveNeedsLogin = true;
+  state.archiveSetup = setup;
+  updateArchiveQueue(state);
+  void updateDisplay(() => state.connectionView.show(win,setup));
+}
+
+function resumeArchiveQueue(state) {
+  if (!state.enabled || !state.archiveNeedsLogin) return;
+  state.archiveNeedsLogin = false;
+  state.archiveSetup = null;
+  updateArchiveQueue(state);
+  startNextArchive(state);
+}
+
+function archiveFromMenu(state, collection, win, options = {}) {
+  if (!state.enabled || !collection) return null;
+  const existing = matchingArchive(state,collection,options.restoredOnly);
+  if (existing) {
+    state.archiveView?.show();
+    if (state.archiveNeedsLogin) void updateDisplay(() => state.connectionView.show(win,state.archiveSetup));
+    return existing.promise;
+  }
+  const scope = options.restoredOnly
+    ? '仅重新归档从云端取回的附件。此后新增的本地 PDF 会保留。'
+    : '归档范围包括子分类。';
+  const isQueued = Boolean(state.currentArchiveJob || state.archiveNeedsLogin);
+  const action = isQueued ? '加入归档队列' : '归档到百度网盘';
+  const timing = (state.archiveNeedsLogin ? '恢复百度网盘连接后队列会继续。' : '')
+    + (isQueued ? '轮到时按当时的分类成员核对附件。退出 Zotero 会清空等待队列。' : '');
+  if (!win.confirm(`将“${collection.name}”${action}？\n\n` + scope + timing
+      + '仅在云端副本通过校验后释放本地空间，其他在用分类共用的文件会留在本机。')) return null;
+  if (!state.enabled) return null;
+  const queuedDuringConfirmation = matchingArchive(state,collection,options.restoredOnly);
+  if (queuedDuringConfirmation) return queuedDuringConfirmation.promise;
+  const job = {collection, win, restoredOnly:Boolean(options.restoredOnly)};
+  job.promise = new Promise((resolve,reject) => {job.resolve = resolve; job.reject = reject;});
+  state.waitingArchives.push(job);
+  if (state.archiveNeedsLogin) pauseArchivesForLogin(state,win,state.archiveSetup);
+  else if (state.currentArchiveJob) updateArchiveQueue(state);
+  else startNextArchive(state);
+  return job.promise;
+}
+
+function startNextArchive(state) {
+  if (!state.enabled || state.archiveNeedsLogin || state.currentArchiveJob || !state.waitingArchives.length) return;
+  const job = state.waitingArchives.shift();
+  state.currentArchiveJob = job;
+  state.activeArchive = job.promise;
+  void (async () => {
+    try { job.resolve(await runArchiveJob(state, job)); }
+    catch (error) { job.reject(error); }
+    finally {
+      state.currentArchiveJob = null;
+      state.activeArchive = null;
+      startNextArchive(state);
+    }
+  })();
+}
+
+function cancelWaitingArchives(state) {
+  state.archiveNeedsLogin = false;
+  state.archiveSetup = null;
+  for (const job of state.waitingArchives.splice(0)) job.resolve({cancelled:true});
+  updateArchiveQueue(state);
+}
+
+async function runArchiveJob(state, job) {
+  let collection = job.collection;
+  const {restoredOnly} = job;
+  const options = {restoredOnly, shouldStop:() => !state.enabled};
+  const win = job.win.closed ? Zotero.getMainWindow() : job.win;
+  if (!win) {
+    updateArchiveQueue(state);
+    return {cancelled:true};
+  }
+  const activity = new BaiduTransferView(win, '归档 · ' + collection.name, formatSize, closed => {
+    state.archiveCards.delete(closed);
+    if (state.archiveView === closed) state.archiveView = null;
+  });
+  state.archiveCards.add(activity);
+  state.archiveView = activity;
+  state.lastResult = null;
+  updateArchiveQueue(state);
+  let started = false;
+  try {
+    const live = await Zotero.Collections.getByLibraryAndKeyAsync(collection.libraryID, collection.key);
+    if (!live || live.deleted || live.id !== collection.id) {
+      activity.finish('已跳过 · '+collection.name, '排队期间分类已被移除。', {autoClose:true});
+      return {cancelled:true};
+    }
+    collection = live;
+    if (!state.enabled) return {cancelled:true};
+    started = true;
+    await updateDisplay(() => state.badges.start(collection));
+    let released = 0;
+    const report = await state.core.archiveCollection(collection, update => {
+      activity.update(update);
+      if (update.archived > released) {
+        released = update.archived;
+        void updateDisplay(() => state.column.refresh());
+      }
+    }, options);
+    state.lastResult = report;
+    await updateDisplay(() => state.badges.finish(collection, report.cancelled ? null : report, options));
+    void updateDisplay(() => state.column.refresh());
+    const lines = [
+      `本次已归档 ${formatSize(report.archivedBytes)}（${report.archived} 个文件）`,
+      `原已仅云端 ${report.alreadyArchived || 0} 个，共用保留 ${report.shared} 个，跳过 ${report.skipped} 个`,
+      `已移除本地文件占用 ${formatSize(report.bytes)}`
+    ];
+    if (Number.isFinite(report.observedFreeBytes)) lines.push(`实测可用空间变化 ${formatSize(report.observedFreeBytes)}`);
+    if (report.errors.length) {
+      lines.push(`失败 ${report.errors.length} 个。首个错误：${report.errors[0].message}`);
+      for (const failure of report.errors) Zotero.logError(new Error(`${failure.key} ${failure.message}`));
+    }
+    const headline = report.cancelled ? '归档已停止' : report.errors.length || report.skipped ? '部分归档' : '归档完成';
+    const setup = report.requiredCLI || (report.needsAuthorization ? {state:'login'} : null);
+    if (setup) lines.push('恢复百度网盘连接后，队列中的其他分类会继续。本分类可在右键菜单中重试。');
+    activity.finish(headline+' · '+collection.name,
+      lines.join('\n'), {autoClose: report.errors.length === 0});
+    if (setup) pauseArchivesForLogin(state, win, setup);
+    return report;
+  } catch (error) {
+    if (started) await updateDisplay(() => state.badges.finish(collection, null, options));
+    activity.finish('归档失败 · '+collection.name, readableError(error));
+    const setup = connectionNeeded(error);
+    if (setup) pauseArchivesForLogin(state, win, setup);
+    throw error;
+  }
+}
+
+async function startup({ id, rootURI }) {
+  await Zotero.initializationPromise;
+  for (const file of ['backend.js', 'core.js', 'progress.js', 'collectionBadges.js', 'statusColumn.js',
+    'baiduConnection.js', 'connectionView.js']) {
+    Services.scriptloader.loadSubScriptWithOptions(rootURI + file, {
+      target: globalThis, ignoreCache: true
+    });
+  }
+  const backend = new BaiduArchiveBackend(rootURI);
+  const env = { Zotero, IOUtils, PathUtils, backend, openingItems: new Map() };
+  const core = new BaiduArchiveCore(env);
+  await core.init();
+  const badges = new BaiduArchiveCollectionBadges({ Zotero, IOUtils, PathUtils, core, formatSize });
+  await updateDisplay(() => badges.init());
+  const column = new BaiduArchiveStatusColumn({ Zotero, IOUtils, PathUtils, core });
+  await updateDisplay(() => column.init(id));
+  const connection = new BaiduArchiveConnection(backend);
+  const connectionView = new BaiduArchiveConnectionView({
+    connection, openURL: url => Zotero.launchURL(url),
+    onReady() {
+      if (!state.enabled) return;
+      Services.prefs.setBoolPref(SETUP_PREF,true);
+      resumeArchiveQueue(state);
+      void queue.resume().catch(error => Zotero.logError(error));
+    }
+  });
+  const queue = backupQueue(core, async (item, status) => {
+    await column.refresh(item);
+    if (status === 'relinked') await badges.refresh();
+  }, setup => {
+    const win = Zotero.getMainWindow();
+    if (win && state.enabled) void updateDisplay(() => connectionView.show(win, setup, {invite:true}));
+  });
+  const state = {
+    backend, env, core, queue, badges, column, connection, connectionView,
+    enabled: true, windows: new Map(), restoreViews: new Set(),
+    activeArchive: null, lastResult: null, currentArchiveJob: null, waitingArchives: [], archiveCards: new Set(), archiveNeedsLogin: false,
+    archiveFromMenu: (collection, win = Zotero.getMainWindow(), options = {}) => archiveFromMenu(state, collection, win, options)
+  };
+  runtime = state;
+  state.menuID = Zotero.MenuManager.registerMenu({
+    menuID: MENU_ID,
+    pluginID: id,
+    target: 'main/library/collection',
+    menus: [{
+      menuType: 'menuitem',
+      onShowing(_event, context) {
+        context.menuElem.id = MENU_ID;
+        context.menuElem.setAttribute('label', '归档到百度网盘并释放本地空间…');
+        context.setVisible(Boolean(selectedCollection(context)));
+        const job = matchingArchive(state,selectedCollection(context),false);
+        if (job && state.archiveNeedsLogin) context.menuElem.setAttribute('label','连接百度网盘以继续归档队列…');
+        else if (job) context.menuElem.setAttribute('label',job === state.currentArchiveJob ? '查看当前归档进度…' : '查看归档队列…');
+        else if (state.activeArchive || state.archiveNeedsLogin) context.menuElem.setAttribute('label','加入归档队列并释放本地空间…');
+        context.setEnabled(true);
+      },
+      onCommand(event, context) {
+        const result = state.archiveFromMenu(selectedCollection(context), event.target.ownerGlobal);
+        if (result) result.catch(Zotero.logError);
+      }
+    }, {
+      menuType: 'menuitem',
+      onShowing(_event, context) {
+        context.menuElem.id = 'baidu-archive-restored';
+        context.menuElem.setAttribute('label','再次归档已取回的附件…');
+        const collection = selectedCollection(context);
+        context.setVisible(Boolean(collection && state.badges.hasArchive(collection)));
+        const job = matchingArchive(state,collection,true);
+        if (job && state.archiveNeedsLogin) context.menuElem.setAttribute('label','连接百度网盘以继续归档队列…');
+        else if (job) context.menuElem.setAttribute('label',job === state.currentArchiveJob ? '查看当前再次归档进度…' : '查看再次归档队列…');
+        else if (state.activeArchive || state.archiveNeedsLogin) context.menuElem.setAttribute('label','将已取回的附件加入归档队列…');
+        context.setEnabled(true);
+      },
+      onCommand(event, context) {
+        const task = state.archiveFromMenu(selectedCollection(context), event.target.ownerGlobal, {restoredOnly:true});
+        if (task) task.catch(Zotero.logError);
+      }
+    }, {
+      menuType: 'menuitem',
+      onShowing(_event, context) {
+        context.menuElem.id = 'baidu-archive-details';
+        context.menuElem.setAttribute('label','查看分类归档明细…');
+        context.setVisible(Boolean(selectedCollection(context)));
+      },
+      onCommand(event, context) {
+        showBaiduArchiveDetails(event.target.ownerGlobal, state.core, selectedCollection(context)).catch(Zotero.logError);
+      }
+    }]
+  });
+  state.observer = Zotero.Notifier.registerObserver(queue, ['item'], id, 120);
+  for (const win of Zotero.getMainWindows()) attachWindow(state, win);
+  Zotero.BaiduArchive = state;
+}
+
+function onMainWindowLoad({ window }) {
+  if (runtime) attachWindow(runtime, window);
+}
+
+function onMainWindowUnload({ window }) {
+  runtime?.connectionView.detach(window);
+  runtime?.column.detach(window);
+  runtime?.badges.detach(window);
+  runtime?.windows.get(window)?.();
+  runtime?.windows.delete(window);
+}
+
+async function shutdown() {
+  const state = runtime;
+  if (!state) return;
+  state.enabled = false;
+  cancelWaitingArchives(state);
+  if (state.menuID) Zotero.MenuManager.unregisterMenu(state.menuID);
+  Zotero.Notifier.unregisterObserver(state.observer);
+  for (const detach of state.windows.values()) detach();
+  state.windows.clear();
+  if (Zotero.BaiduArchive === state) delete Zotero.BaiduArchive;
+  await Promise.allSettled([state.queue.stop(), state.activeArchive]);
+  state.connectionView.close();
+  for (const view of state.archiveCards) view.destroy();
+  for (const view of state.restoreViews) view.destroy();
+  state.restoreViews.clear();
+  await state.column.close();
+  await state.badges.close();
+  await state.core.close();
+  runtime = undefined;
+}
+
+function install() {}
+function uninstall() {}
