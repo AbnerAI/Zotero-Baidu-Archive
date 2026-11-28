@@ -17,7 +17,7 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
     async init() {
         if (await this.io.exists(this.path)) {
             const saved = await this.io.readJSON(this.path);
-            if (saved.version !== 1 || !saved.collections || typeof saved.collections !== "object") {
+            if (saved.version !== 1 || !saved.collections || typeof saved.collections !== "object" || Array.isArray(saved.collections)) {
                 throw new Error("分类状态记录格式不受支持。");
             }
             this.completed = saved.collections;
@@ -161,9 +161,18 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
     latestResult(collection) {
         const prior = this.completed[this._key(collection)];
         if (!prior) return null;
-        if (prior.lastResult) {
-            const result = prior.lastResult;
-            return {...result, errors: result.errors.map(error => ({...error}))};
+        const result = prior.lastResult;
+        if (result && typeof result === "object" && !Array.isArray(result)) {
+            const errors = Array.isArray(result.errors) ? result.errors.filter(row => row && typeof row === "object") : [];
+            const snapshot = {...result, errors: errors.map(row => ({...row}))};
+            delete snapshot.remainingFailures;
+            const shown = new Set(snapshot.errors.map(row => row.key));
+            const remaining = new Map();
+            for (const row of this._pendingFailures(prior).values()) {
+                if (!shown.has(row.key)) remaining.set(row.key, row);
+            }
+            if (remaining.size) snapshot.remainingFailures = [...remaining.values()];
+            return snapshot;
         }
         // Earlier releases saved aggregate counts only. A newly started collection
         // can also have an interrupted marker before its first result exists.
@@ -174,6 +183,97 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
             failed: prior.failed || 0, shared: prior.shared || 0, skipped: prior.skipped || 0,
             errors: [], fatalMessage: ""
         };
+    }
+
+    _validAttachmentKey(key) {
+        return typeof key === "string" && /^[A-Z0-9]{8}$/.test(key);
+    }
+
+    _pendingFailures(prior) {
+        const result = prior?.lastResult;
+        // 0.2.1 already saved exact errors, but no separate retry list. Once
+        // a list exists, even an empty one is authoritative after a retry.
+        let rows = prior?.pendingFailures;
+        if (prior && !Object.hasOwn(prior, "pendingFailures") && Array.isArray(result?.errors)) {
+            rows = result.errors.map(row => ({...row, restoredOnly:result.restoredOnly}));
+        }
+        const pending = new Map();
+        for (const row of Array.isArray(rows) ? rows : []) {
+            if (this._validAttachmentKey(row?.key) && typeof row.restoredOnly === "boolean") {
+                pending.set(row.restoredOnly + "/" + row.key, {...row});
+            }
+        }
+        return pending;
+    }
+
+    retryableFailures(collection, restoredOnly) {
+        if (!collection || collection.deleted || collection.libraryID !== this.Z.Libraries?.userLibraryID) return null;
+        const prior = this.completed[this._key(collection)];
+        const pending = [...this._pendingFailures(prior).values()];
+        if (!pending.length) return null;
+        // Different historical selections can coexist. Retry one original
+        // scope at a time, so a restored-only selection cannot become a full archive.
+        const latestScope = prior.lastResult?.restoredOnly;
+        const defaultScope = pending.some(row => row.restoredOnly === latestScope) ? latestScope : pending[0].restoredOnly;
+        const scope = restoredOnly === undefined ? defaultScope : restoredOnly;
+        const keys = pending.filter(row => row.restoredOnly === scope).map(row => row.key);
+        return keys.length ? {keys, restoredOnly:scope} : null;
+    }
+
+    _mergeFailures(previous, result, report, retryKeys) {
+        const pending = this._pendingFailures(previous);
+        const requested = retryKeys === undefined ? null : new Set(Array.isArray(retryKeys) ? retryKeys : []);
+        for (const failure of result.errors) {
+            if (!this._validAttachmentKey(failure.key) || (requested && !requested.has(failure.key))) continue;
+            pending.set(result.restoredOnly + "/" + failure.key, {...failure, restoredOnly:result.restoredOnly});
+        }
+        // A failure can be followed by confirmed removal from this collection
+        // within the same pass. Keep its error report, settle its retry keys.
+        for (const key of Array.isArray(report?.resolvedKeys) ? report.resolvedKeys : []) {
+            if (requested && !requested.has(key)) continue;
+            pending.delete("false/" + key);
+            pending.delete("true/" + key);
+        }
+        return [...pending.values()];
+    }
+
+    // A private, explicitly identified historical result can supply keys that
+    // the pre-0.2.1 collection record never stored. The original count and all
+    // distinct keys must be accounted for before any change to the record.
+    recoverLegacyFailures(collection, receipt) {
+        return this._serial(async () => {
+            const key = this._key(collection), previous = this.completed[key];
+            const validCount = value => Number.isSafeInteger(value) && value >= 0;
+            if (collection.libraryID !== this.Z.Libraries?.userLibraryID || collection.deleted
+                || receipt?.libraryID !== collection.libraryID || receipt.collectionKey !== collection.key
+                || !previous || previous.lastResult || Object.hasOwn(previous, "pendingFailures") || previous.interrupted
+                || !validCount(receipt.failed) || !receipt.failed || receipt.failed !== previous.failed
+                || !validCount(receipt.shared) || receipt.shared !== previous.shared
+                || !validCount(receipt.skipped) || receipt.skipped !== previous.skipped
+                || typeof receipt.restoredOnly !== "boolean" || !Number.isSafeInteger(receipt.finishedAt) || receipt.finishedAt <= 0 || receipt.finishedAt > Date.now()
+                || !Array.isArray(receipt.errors) || receipt.errors.length !== receipt.failed
+                || new Set(receipt.errors.map(row=>row?.key)).size !== receipt.failed
+                || receipt.errors.some(row=>!this._validAttachmentKey(row?.key) || typeof row.message !== "string" || !row.message.trim())) {
+                throw new Error("历史失败明细与本分类的旧归档记录不符。");
+            }
+            if (this.running.has(key) || this.waiting.has(key)) throw new Error("请等待本分类的归档任务结束。");
+            const errors = receipt.errors.map(({key, fileName, message})=>({key,
+                fileName:typeof fileName === "string" ? fileName : "", message}));
+            await this._scan();
+            const group = this.groups.get(key);
+            const members = new Set([...(group?.cloud || []), ...(group?.other || [])].map(token=>token.split("|",1)[0]));
+            if (this.running.has(key) || this.waiting.has(key) || this.completed[key] !== previous) {
+                throw new Error("分类归档记录已改变。");
+            }
+            const prior = this.latestResult(collection);
+            const next = {...previous, lastResult:{...prior, finishedAt:receipt.finishedAt, restoredOnly:receipt.restoredOnly, errors},
+                pendingFailures:errors.filter(row=>members.has(row.key)).map(row=>({...row, restoredOnly:receipt.restoredOnly}))};
+            this.completed[key] = next;
+            try { await this._save(); }
+            catch (error) { this.completed[key] = previous; throw error; }
+            this._paintAll();
+            return this.retryableFailures(collection);
+        });
     }
 
     async _result(collection, report, restoredOnly, error) {
@@ -200,25 +300,27 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
         };
     }
 
-    finish(collection, report, {restoredOnly = false, error} = {}) {
+    finish(collection, report, {restoredOnly = false, retryKeys, error} = {}) {
         const key = this._key(collection);
         return this._serial(async () => {
             try {
                 const previous = this.completed[key] || {};
                 const result = await this._result(collection, report, restoredOnly, error);
+                if (retryKeys !== undefined) result.retryOnly = true;
+                const pendingFailures = this._mergeFailures(previous, result, report, retryKeys);
                 let knownLocal = previous.knownLocal || [];
                 try {
                     // Keep the running flag during the scan so it includes all-shared collections.
                     await this._scan();
-                    if (!restoredOnly && !result.interrupted && !result.failed && !result.skipped) {
+                    if (retryKeys === undefined && !restoredOnly && !result.interrupted && !result.failed && !result.skipped) {
                         knownLocal = Array.from(this.groups.get(key)?.other || []);
                     }
                 } finally {
                     // A badge refresh can fail independently of the archive. Retain the result either way.
                     this.completed[key] = {
                         interrupted: result.interrupted, failed: result.failed, skipped: result.skipped,
-                        shared: restoredOnly ? previous.shared || result.shared : result.shared,
-                        knownLocal, lastResult: result
+                        shared: restoredOnly || retryKeys !== undefined ? previous.shared || result.shared : result.shared,
+                        knownLocal, lastResult: result, pendingFailures
                     };
                     await this._save();
                 }
@@ -249,8 +351,11 @@ globalThis.BaiduArchiveCollectionBadges = class BaiduArchiveCollectionBadges {
         }
         const expected = new Set(prior.knownLocal || []);
         const fresh = [...(group?.other || [])].some(token => !expected.has(token));
-        if (prior.interrupted || prior.failed || fresh || unknown || (prior.skipped && group?.other.size)) {
+        const pendingCount = Array.isArray(prior.pendingFailures)
+            ? new Set(prior.pendingFailures.filter(row=>this._validAttachmentKey(row?.key)).map(row=>row.key)).size : 0;
+        if (prior.interrupted || prior.failed || pendingCount || fresh || unknown || (prior.skipped && group?.other.size)) {
             const why = prior.interrupted ? "上次归档中断。" : prior.failed ? "上次归档有 " + prior.failed + " 个文件失败。" :
+                pendingCount ? "仍有 " + pendingCount + " 个归档失败附件待处理。" :
                 unknown ? "存在本地缺失或无法确认的附件。" : fresh ? "有新加入或已恢复的本地附件。" : "上次归档有跳过的文件。";
             return {state: "partial", text: "部分归档 " + size, tip: why + counts};
         }

@@ -777,3 +777,96 @@ test('retry after a failed migration ledger write persists the already reconcile
     assert.equal((await x.env.IOUtils.readJSON(x.core.ledger)).entries[x.core._ref(a)].relativePath,'retry.pdf');
     assert.equal(await x.core.ensureLocal(a),true);
 });
+
+test('failed-only retries snapshot the exact requested keys and never touch a new or unrelated PDF', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const retry=await x.item(1,'retry.pdf',[2]);retry.key='RETRY001';
+    const other=await x.item(2,'new.pdf',[1]);other.key='OTHER001';
+    const old=await x.item(3,'moved.pdf',[3]);old.key='MOVED001';
+    const unavailable=await x.item(4,'missing.pdf',[2]);unavailable.key='MISSIN01';unavailable.getFilePath=()=>null;
+    const trash=await x.item(5,'trash.pdf',[2],5,1);trash.key='TRASH001';
+    const hashes=[],objects=[],events=[];
+    const hash=x.backend.sha256;x.backend.sha256=async p=>{hashes.push(p);return hash(p);};
+    x.backend.remotePresence=async key=>{objects.push(key);return 'missing';};
+    const keys=[retry.key,old.key,trash.key,unavailable.key,'GONE0001',retry.key];
+    const task=x.core.archiveCollection(x.col,s=>events.push(s),{retryKeys:keys});
+    keys.push(other.key);
+    const result=await task;
+    assert.equal(result.archived,1);assert.equal(objects.length,1);assert.equal(events.at(-1).total,1);
+    assert.deepEqual(new Set(result.resolvedKeys),new Set([retry.key,old.key,trash.key,'GONE0001']));
+    for(const item of [other,old,trash]) {assert.equal(sync.existsSync(item.getFilePath()),true);assert.equal(hashes.includes(item.getFilePath()),false);}
+    assert.equal(sync.existsSync(retry.getFilePath()),false);
+    for(const invalid of [null,undefined,123,'RETRY001',['BAD'],['RETRY001',null],Array(1)]) {
+        await assert.rejects(x.core.archiveCollection(x.col,null,{retryKeys:invalid}));
+    }
+    const empty=await x.core.archiveCollection(x.col,null,{retryKeys:[]});assert.equal(empty.archived,0);assert.equal(objects.length,1);
+});
+
+test('failed-only retries keep unselected aliases, hard links and mixed collection permissions untouched', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const a=await x.item(1,'aliases.pdf',[1]);a.key='ALIAS001';
+    const b=await x.item(2,'aliases.pdf',[1]);b.key='ALIAS002';
+    const shared=await x.item(3,'shared.pdf',[1,3]);shared.key='SHARE001';
+    const hard=await x.item(4,'hard.pdf',[1]);hard.key='HARD0001';await fs.link(hard.getFilePath(),path.join(x.base,'other-link.pdf'));
+    let lookups=0;x.backend.remotePresence=async()=>{lookups++;return 'missing';};
+    let r=await x.core.archiveCollection(x.col,null,{retryKeys:[a.key,shared.key,hard.key]});
+    assert.equal(r.archived,0);assert.equal(r.shared,2);assert.equal(r.skipped,1);assert.equal(lookups,0);assert.deepEqual(r.resolvedKeys,[]);
+    assert.deepEqual(x.core.state.permissions,{});
+    const events=[];x.backend.upload=async()=>{throw Error('upload denied');};
+    r=await x.core.archiveCollection(x.col,v=>events.push(v),{retryKeys:[a.key,b.key]});
+    assert.deepEqual(r.errors.map(e=>e.key).sort(),[a.key,b.key]);assert.deepEqual(r.resolvedKeys,[]);
+    assert.equal(r.failedFiles,1);assert.equal(events.at(-1).completed,1);assert.equal(events.at(-1).total,1);
+    assert.equal(sync.existsSync(a.getFilePath()),true);
+});
+
+test('retry adopts a preexisting unrecorded cloud object only after full readback, and never uploads on an inconclusive listing', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const good=await x.item(1,'readable.pdf',[1]);good.key='READ0001';
+    const bad=await x.item(2,'corrupt.pdf',[1]);bad.key='BAD00001';
+    const denied=await x.item(3,'denied.pdf',[1]);denied.key='DENIED01';
+    const absent=await x.item(4,'absent.pdf',[1]);absent.key='ABSENT01';
+    const keys=[];
+    for(const it of [good,bad,denied,absent])keys.push(x.backend.pathForDigest(await x.backend.sha256(it.getFilePath())));
+    x.remote.set(keys[0],await fs.readFile(good.getFilePath()));x.remote.set(keys[1],Buffer.from('changed'));
+    const uploads=[],reads=[];const upload=x.backend.upload,download=x.backend.download;
+    x.backend.upload=async(src,key)=>{uploads.push(key);return upload(src,key);};
+    x.backend.download=async(key,dest)=>{reads.push(key);if(key===keys[2])throw Error('download errno 20013');return download(key,dest);};
+    x.backend.remotePresence=async key=>{if(key===keys[2])throw Error('listing denied');return key===keys[3]?'missing':key===keys[1]?'unknown':'present';};
+    const r=await x.core.archiveCollection(x.col,null,{retryKeys:[good.key,bad.key,denied.key,absent.key]});
+    assert.equal(r.archived,2);assert.equal(r.fullVerified,2);assert.deepEqual(uploads,[keys[3]]);assert.equal(reads.length,4);
+    assert.deepEqual(new Set(r.resolvedKeys),new Set([good.key,absent.key]));
+    assert.deepEqual(r.errors.map(e=>e.key).sort(),[bad.key,denied.key]);
+    for(const it of [bad,denied])assert.equal(sync.existsSync(it.getFilePath()),true);
+    assert.equal(x.core.state.entries['1/'+denied.key],undefined);
+});
+
+test('failed-only re-archive preserves restored-only scope and stops if a new physical alias arrives during verification', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const restored=await x.item(1,'restored.pdf',[1]);restored.key='RESTORE1';
+    const cloud=await x.item(2,'archived.pdf',[1]);cloud.key='CLOUD001';
+    await x.core.archiveCollection(x.col);await x.core.ensureLocal(restored);
+    const fresh=await x.item(3,'fresh.pdf',[1]);fresh.key='FRESH001';
+    x.backend.remotePresence=async()=> 'present';
+    const download=x.backend.download;
+    x.backend.download=async(...args)=>{await download(...args);const alias=await x.item(4,'restored.pdf',[1]);alias.key='ALIAS004';for(const o of x.changes)o.notify('add','item',[alias.id]);};
+    const r=await x.core.archiveCollection(x.col,null,{retryKeys:[restored.key,cloud.key,fresh.key],restoredOnly:true});
+    assert.equal(r.archived,0);assert.equal(r.alreadyArchived,1);assert.equal(r.shared,1);assert.deepEqual(r.resolvedKeys,[cloud.key]);
+    assert.equal(sync.existsSync(fresh.getFilePath()),true);assert.equal(sync.existsSync(restored.getFilePath()),true);
+    assert.equal(x.core.state.entries['1/'+fresh.key],undefined);assert.deepEqual(x.core.state.permissions,{});
+});
+
+test('a membership change during the final scan retains an uncertain pending retry key', async t => {
+    const x=await fixture();t.after(x.cleanup);
+    const item=await x.item(7,'moving.pdf',[3]);item.key='MOVED007';
+    let dbChange=0,scans=0;const inventory=x.core._inventory.bind(x.core);
+    x.env.Zotero.DB.valueQueryAsync=async()=>dbChange;
+    x.core._inventory=async collection=>{
+        const result=await inventory(collection);
+        if(++scans===2)x.assignments.push({itemID:item.id,collectionID:1});
+        dbChange++;
+        return result;
+    };
+    const r=await x.core.archiveCollection(x.col,null,{retryKeys:[item.key]});
+    assert.equal(scans,2);assert.equal(r.archived,0);assert.deepEqual(r.resolvedKeys,[]);
+    assert.ok(sync.existsSync(item.getFilePath()));
+});

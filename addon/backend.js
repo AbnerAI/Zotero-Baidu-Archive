@@ -310,11 +310,41 @@ globalThis.BaiduArchiveBackend = class BaiduArchiveBackend {
                 error.code = "BAIDU_AUTH_REQUIRED";
                 throw error;
             }
-            const errno = String(reply?.error || "").match(/errno\s*[=:]\s*(-?\d+)/i);
-            throw new Error("百度网盘操作失败（" + args[0] + "，" +
-                (errno ? "errno " + errno[1] : "退出码 " + code) + "）");
+            const upstream = String(reply?.error || "");
+            const errno = upstream.match(/\berrno\s*[=:]\s*(-?\d+)\b/i)?.[1];
+            const reason = errno ? "errno " + errno : code ? "退出码 " + code : "百度工具未返回成功结果";
+            const error = new Error("百度网盘操作失败（" + args[0] + "，" + reason + "）");
+            if (errno) error.baiduErrno = Number(errno);
+            throw error;
         }
         return reply.data;
+    }
+
+    // A failed upload can still have created the object. Look for the exact
+    // path before retrying. Only an exhausted, well-formed listing proves absence.
+    async remotePresence(remotePath) {
+        this.checkRemote(remotePath);
+        const shard = remotePath.slice(0, remotePath.lastIndexOf("/"));
+        const pageSize = 50;
+        const seen = new Set();
+        for (let start = 0; ; start += pageSize) {
+            let entries;
+            try {
+                entries = await this.command(["ls", shard, "--limit", String(pageSize), "--start", String(start)]);
+            }
+            catch (error) {
+                if (error.code === "BAIDU_AUTH_REQUIRED" || error.code === "BAIDU_CLI_REQUIRED") throw error;
+                return error.baiduErrno === 31066 && start === 0 ? "missing" : "unknown";
+            }
+            if (!Array.isArray(entries) || entries.length > pageSize) return "unknown";
+            for (const row of entries) {
+                const path = typeof row?.path === "string" ? row.path.replace(/^\/apps\/bdpan\//, "") : "";
+                if (path === remotePath) return row.isdir === false ? "present" : "unknown";
+                if (path.slice(0, path.lastIndexOf("/")) !== shard || seen.has(path)) return "unknown";
+                seen.add(path);
+            }
+            if (entries.length < pageSize) return "missing";
+        }
     }
 
     async cloudIdentity(remotePath) {

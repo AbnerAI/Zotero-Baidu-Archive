@@ -86,3 +86,37 @@ test('Windows deletion rechecks exact content, link count, consent and exclusive
     assert.equal(deletes,0);assert.equal(closes,3);
     assert.equal(await files.removeHeld(held,id,hash),true);assert.equal(deletes,1);assert.equal(closes,4);
 });
+
+test('retry distinguishes an exact remote object, exhausted pages, and unreadable or inconsistent listings', async()=>{
+    const b=Object.create(BaiduArchiveBackend.prototype);
+    const remote=b.pathForDigest('aa'.repeat(32)), shard=remote.slice(0,remote.lastIndexOf('/'));
+    const row=path=>({path:'/apps/bdpan/'+path,isdir:false});
+    const page=Array.from({length:50},(_,i)=>row(shard+'/'+i+'.pdf'));
+    const offsets=[];
+    b.command=async ([op,dir,limit,count,start,offset])=>{
+        assert.deepEqual([op,dir,limit,count,start],['ls',shard,'--limit','50','--start']);
+        offsets.push(offset); return offset==='0' ? page : [row(remote)];
+    };
+    assert.equal(await b.remotePresence(remote),'present');assert.deepEqual(offsets,['0','50']);
+    b.command=async ([,,,,,offset])=>offset==='0' ? page : [];
+    assert.equal(await b.remotePresence(remote),'missing');
+    for(const invalid of [page,[{}],[{...row(remote),isdir:true}],[row('different/directory/file')],{}]){
+        b.command=async()=>invalid;
+        assert.equal(await b.remotePresence(remote),'unknown');
+    }
+    b.command=async()=>{throw Object.assign(Error(),{baiduErrno:20013});};
+    assert.equal(await b.remotePresence(remote),'unknown');
+    b.command=async()=>{throw Object.assign(Error(),{baiduErrno:31066});};
+    assert.equal(await b.remotePresence(remote),'missing');
+    b.command=async()=>{throw Object.assign(Error('auth'),{code:'BAIDU_AUTH_REQUIRED'});};
+    await assert.rejects(b.remotePresence(remote),/auth/);
+});
+
+test('a CLI error from a successful process exposes only the operation and numeric Baidu errno',async()=>{
+    const b=Object.create(BaiduArchiveBackend.prototype);
+    b.getCLI=()=>'/test';
+    b.run=async()=>({code:0,stdout:JSON.stringify({code:1,error:'errno=20013 private-url/secret',data:{code:1}})});
+    await assert.rejects(b.command(['upload','/private']),e=>e.baiduErrno===20013 && e.message==='百度网盘操作失败（upload，errno 20013）');
+    b.run=async()=>({code:0,stdout:'unexpected secret'});
+    await assert.rejects(b.command(['download']),e=>e.message==='百度网盘操作失败（download，百度工具未返回成功结果）');
+});

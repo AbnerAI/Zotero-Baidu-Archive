@@ -473,9 +473,10 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 this.stage = stage;
                 const { archived = 0, alreadyArchived = 0, shared = 0, skipped = 0, bytes: releasedBytes = 0, errors = [] } = result;
                 const failed = errors.length;
+                const failedFiles = result.failedFiles ?? failed;
                 const snapshot = {
                     stage, fileName: this.fileName, index: this.index, total: this.total,
-                    completed: archived + alreadyArchived + shared + skipped + failed + this.restored,
+                    completed: archived + alreadyArchived + shared + skipped + failedFiles + this.restored,
                     archived, alreadyArchived, shared, skipped, failed, archivedBytes: result.archivedBytes,
                     releasedBytes, bytes, totalBytes
                 };
@@ -545,7 +546,7 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         }
     }
 
-    async _backup(items, path, reverify, progress, { relinkOnly = false } = {}) {
+    async _backup(items, path, reverify, progress, { relinkOnly = false, retry = false } = {}) {
         const sources = new Map(items.map(item => [this._ref(item), item.attachmentPath]));
         const size = (await this.backend.stat(path))?.size;
         if (size === undefined) return null;
@@ -561,7 +562,25 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         if (relinkOnly && !existing) return null;
         let result = existing;
         let verification = null;
-        if (!existing) {
+        let upload = !existing;
+        if (retry) {
+            // An earlier upload may have committed the exact object even though its response failed.
+            // A denied/incomplete listing is never permission to write over a remote object.
+            const remotePath = this.backend.pathForDigest(sha256);
+            let presence;
+            try { presence = await this.backend.remotePresence(remotePath); }
+            catch (error) {
+                if (error.code === "BAIDU_AUTH_REQUIRED" || error.code === "BAIDU_CLI_REQUIRED") throw error;
+                presence = "unknown";
+            }
+            upload = presence === "missing";
+            if (!upload && !existing) {
+                result = {remotePath, size, sha256};
+                result.cloudObject = await this._verify(result, progress);
+                verification = "full";
+            }
+        }
+        if (upload) {
             const snapshot = this._temp(this.folder, "upload");
             try {
                 await this.io.copy(path, snapshot, { noOverwrite: true });
@@ -577,7 +596,7 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
             } finally {
                 await this.io.remove(snapshot, { ignoreAbsent: true });
             }
-        } else if (reverify) {
+        } else if (reverify && existing) {
             progress?.emit("check");
             const now = existing.cloudObject && await this._cloudIdentity(existing.remotePath);
             if (this._sameCloudObject(existing.cloudObject, now, size)) {
@@ -759,10 +778,15 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         const ids = rows.map(row => row.itemID);
         const libraryItems = ids.length ? await this.Z.Items.getAsync(ids) : [];
         const byID = new Map(libraryItems.map(item => [item.id, item]));
-        const groups = new Map();
+        const groups = new Map(), targetKeys = new Set();
         for (const row of rows) {
             const item = byID.get(row.itemID);
             if (!item) throw new Error("附件清单在读取期间发生变化。");
+            const assigned = [...(membership.get(row.owner) || [])];
+            if (row.owner !== item.id) assigned.push(...(membership.get(item.id) || []));
+            const eligible = !row.trashed && this._pdf(item);
+            const isTarget = eligible && assigned.some(edge => edge.target);
+            if (isTarget) targetKeys.add(item.key);
             const path = this._source(item);
             if (!path) continue;
             let canonical;
@@ -780,16 +804,12 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 groups.set(key, group);
             }
             group.items.push(item);
-            const assigned = [...(membership.get(row.owner) || [])];
-            if (row.owner !== item.id) assigned.push(...(membership.get(item.id) || []));
-            const eligible = !row.trashed && this._pdf(item);
-            const isTarget = eligible && assigned.some(edge => edge.target);
             group.target ||= isTarget;
             group.blocked ||= !eligible || !assigned.length || path !== group.path;
             group.outside ||= assigned.some(edge => !edge.target);
             group.refs.push({ key: this._ref(item), source: item.attachmentPath, owner: row.owner, target: isTarget, edges: assigned });
         }
-        return { groups, revision, changes };
+        return { groups, revision, changes, targetKeys, collectionLive: subtree.has(collection.id) };
     }
 
     _intent(group) {
@@ -843,12 +863,12 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
             && current.size === data.size && await this.backend.sha256(path) === data.sha256;
     }
 
-    async _release(group, isEligible, progress, shouldStop) {
+    async _release(group, isEligible, progress, shouldStop, retry) {
         const path = await this._safePath(group.path);
         if (!path || !(await this.io.exists(path)) || this._open(group.items)) return { status: "skipped" };
         const identity = await this.backend.fileIdentity(path);
         if (!identity || identity.nlink !== 1 || await this.backend.isOpen(path)) return { status: "skipped" };
-        const record = await this._backup(group.items, path, true, progress);
+        const record = await this._backup(group.items, path, true, progress, {retry});
         if (!record || !(await this._unchanged(path, identity, record))) return { status: "skipped" };
         if (!await isEligible(false, record.sha256)) return { status: "shared" };
         if (this._open(group.items)) return { status: "skipped" };
@@ -934,20 +954,30 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         return { files };
     }
 
-    archiveCollection(collection, onProgress, { restoredOnly = false, shouldStop = () => false } = {}) {
+    archiveCollection(collection, onProgress, options = {}) {
+        const { restoredOnly = false, shouldStop = () => false } = options;
+        let retryKeys = null;
+        if (Object.hasOwn(options, "retryKeys")) {
+            if (!Array.isArray(options.retryKeys) || !Array.from(options.retryKeys).every(
+                key => typeof key === "string" && /^[A-Z0-9]{8}$/.test(key))) {
+                return Promise.reject(new Error("失败附件的标识无效，请查看归档明细。"));
+            }
+            retryKeys = new Set(options.retryKeys);
+        }
         const result = { archived: 0, alreadyArchived: 0, shared: 0, skipped: 0, archivedBytes: 0, bytes: 0, observedFreeBytes: 0,
-            fastVerified: 0, fullVerified: 0, errors: [] };
+            fastVerified: 0, fullVerified: 0, failedFiles: 0, errors: [], resolvedKeys: [] };
+        if (retryKeys?.size === 0) return Promise.resolve(result);
         const progress = this._progress(onProgress, result);
         progress?.emit("queued");
         return this._one(async () => {
             if (shouldStop()) return {...result, cancelled:true};
             this.passChanges = new Set();
-            try { return await this._archiveCollection(collection, result, progress, restoredOnly, shouldStop); }
+            try { return await this._archiveCollection(collection, result, progress, restoredOnly, shouldStop, retryKeys); }
             finally { this.passChanges = null; }
         });
     }
 
-    async _archiveCollection(collection, result, progress, restoredOnly, shouldStop) {
+    async _archiveCollection(collection, result, progress, restoredOnly, shouldStop, retryKeys) {
         if (!collection || collection.libraryID !== this.Z.Libraries.userLibraryID || collection.deleted) {
             throw new Error("请选择个人文献库中的普通分类。");
         }
@@ -955,13 +985,28 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
         progress?.emit("scan");
         let inventory = await this._inventory(collection);
         const candidates = [];
+        const recordFailure = (targets, error) => {
+            result.failedFiles++;
+            for (const item of targets) result.errors.push({key:item.key, message:String(error.message || error)});
+        };
         for (const group of inventory.groups.values()) {
             if (shouldStop()) return {...result, cancelled:true};
             if (!group.target) continue;
-            if (restoredOnly) {
+            const targets = group.items.filter((item, i) => group.refs[i].target && (!retryKeys || retryKeys.has(item.key)));
+            if (!targets.length) continue;
+            // A retry authorizes only these attachments. Account for every physical alias, including
+            // unselected aliases in the same collection, without backing them up or granting permissions.
+            const unselectedAlias = Boolean(retryKeys && targets.length !== group.items.length);
+            if (restoredOnly && !unselectedAlias) {
                 if (!group.items.some((item, i) => group.refs[i].target && this.state.entries[this._ref(item)]?.slot)) continue;
                 const path = await this._safePath(group.path);
-                if (!path || !(await this.io.exists(path))) continue;
+                if (!path || !(await this.io.exists(path))) {
+                    if (path && retryKeys && this._isMappedCloudGroup(group, path)) {
+                        result.alreadyArchived++;
+                        result.resolvedKeys.push(...targets.map(item => item.key));
+                    }
+                    continue;
+                }
                 // An explicit re-archive can arrive before the queued item-modify
                 // backup. Reconcile candidate moves without backing up new files.
                 const moved = group.items.filter(item => {
@@ -971,17 +1016,20 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 if (moved.length) {
                     try { await this._backup(moved, path, false, null, { relinkOnly: true }); }
                     catch (error) {
-                        result.errors.push({ key: moved[0].key, message: String(error.message || error) });
+                        recordFailure(targets, error);
                         continue;
                     }
                 }
                 if (!group.items.some((item, i) => group.refs[i].target && this._wasArchived(this._record(item), path))) continue;
             }
-            candidates.push(group);
+            candidates.push({group, targets, unselectedAlias});
         }
-        if (progress) progress.total = candidates.length;
+        if (progress) {
+            progress.index = result.alreadyArchived + result.failedFiles;
+            progress.total = candidates.length + progress.index;
+        }
         const archivedDigests = new Set();
-        for (const group of candidates) {
+        for (const {group, targets, unselectedAlias} of candidates) {
             if (shouldStop()) { result.cancelled = true; break; }
             if (progress) {
                 progress.index++;
@@ -1000,13 +1048,15 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 const path = await this._safePath(group.path);
                 if (!path) { result.skipped++; continue; }
                 if (!(await this.io.exists(path))) {
-                    if (this._isMappedCloudGroup(group, path)) result.alreadyArchived++;
-                    else result.skipped++;
+                    if (this._isMappedCloudGroup(group, path)) {
+                        result.alreadyArchived++;
+                        result.resolvedKeys.push(...targets.map(item => item.key));
+                    } else result.skipped++;
                     continue;
                 }
                 // A freshly added attachment can share the same physical path as
                 // a restored attachment. Selective eviction never authorizes it.
-                if (group.blocked || (restoredOnly && !group.items.every(item => this._wasArchived(this._record(item), path)))) {
+                if (group.blocked || unselectedAlias || (restoredOnly && !group.items.every(item => this._wasArchived(this._record(item), path)))) {
                     result.shared++;
                     continue;
                 }
@@ -1014,17 +1064,18 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 const isEligible = async (finalCheck, digest) => {
                     const current = await currentGroup(finalCheck);
                     if (!this._eligible(current, intent, path, digest)) return false;
+                    if (retryKeys && !current.items.every((item, i) => current.refs[i].target && retryKeys.has(item.key))) return false;
                     if (restoredOnly && !current.items.every(item => this._wasArchived(this._record(item), path))) return false;
                     const oldIDs = new Set(group.items.map(it => it.id));
                     return oldIDs.size === current.items.length && current.items.every(it => oldIDs.has(it.id));
                 };
                 let release = { status: "shared" };
-                if (await isEligible(false, hash)) release = await this._release(group, isEligible, progress, shouldStop);
+                if (await isEligible(false, hash)) release = await this._release(group, isEligible, progress, shouldStop, !!retryKeys);
                 if (release.status === "stopped" || (shouldStop() && release.status !== "archived")) {
                     result.cancelled = true;
                     break;
                 }
-                if (release.status === "shared") {
+                if (release.status === "shared" && !retryKeys) {
                     // Record the selection only for existing attachment memberships
                     // and these exact bytes. A new paper in this collection receives
                     // no blanket permission, and every new outside edge still counts.
@@ -1035,6 +1086,7 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                 }
                 result[release.status]++;
                 if (release.status === "archived") {
+                    result.resolvedKeys.push(...targets.map(item => item.key));
                     if (!archivedDigests.has(release.sha256)) {
                         archivedDigests.add(release.sha256);
                         result.archivedBytes += release.size;
@@ -1045,12 +1097,25 @@ globalThis.BaiduArchiveCore = class BaiduArchiveCore {
                     else result.fullVerified++;
                 }
             } catch (error) {
-                result.errors.push({ key: group.items[0].key, message: String(error.message || error) });
+                recordFailure(targets, error);
                 if (error.code === "BAIDU_AUTH_REQUIRED") result.needsAuthorization = true;
                 if (error.code === "BAIDU_CLI_REQUIRED") {
                     result.requiredCLI = {state:"cliRequired", reason:error.reason, message:error.message};
                 }
                 if (this.state.pending || result.needsAuthorization || result.requiredCLI) break;
+            }
+        }
+        if (retryKeys && !result.cancelled && !result.requiredCLI && !result.needsAuthorization) {
+            // Distinguish an attachment that left the collection from a still-selected item with
+            // an unavailable local path. Recheck membership after asynchronous transfer work.
+            if (inventory.revision !== this.revision || inventory.changes !== await this.Z.DB.valueQueryAsync("SELECT total_changes()")) {
+                inventory = await this._inventory(collection);
+            }
+            const changes = await this.Z.DB.valueQueryAsync("SELECT total_changes()");
+            if (inventory.collectionLive && inventory.changes === changes && inventory.revision === this.revision) {
+                const resolved = new Set(result.resolvedKeys);
+                for (const key of retryKeys) if (!inventory.targetKeys.has(key)) resolved.add(key);
+                result.resolvedKeys = [...resolved];
             }
         }
         progress?.emit("done");

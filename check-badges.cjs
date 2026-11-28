@@ -230,3 +230,164 @@ test('a classification scan failure still saves the finished operation and its e
     assert.equal(saved.collections['1/COL'].lastResult.errors[0].message,'checksum mismatch');
     await b.close();
 });
+
+function retryFixture() {
+    const files=new Map();
+    const col={key:'COLL0001', libraryID:1};
+    const A='KEYAAA01', B='KEYBBB02', C='KEYCCC03', D='KEYDDD04', E='KEYEEE05';
+    const rows=[A,B,C,D,E].map(akey=>({ckey:col.key,akey,source:'attachments:'+akey+'.pdf'}));
+    const env={core:{folder:'/private-profile',state:{entries:{}},displayPath:src=>'/linked/'+src.slice(12)},
+        formatSize,PathUtils:path, IOUtils:{exists:file=>files.has(file),readJSON:file=>structuredClone(files.get(file)),
+            writeJSON:(file,value)=>files.set(file,structuredClone(value))},
+        Zotero:{Libraries:{userLibraryID:1},Attachments:{LINK_MODE_LINKED_FILE:2},DB:{queryAsync:async()=>rows},
+            Notifier:{registerObserver:()=>1,unregisterObserver(){}}}};
+    const make=()=>new BaiduArchiveCollectionBadges(env);
+    const error=(key,message='service declined')=>({key,fileName:key+'.pdf',message});
+    return {files,col,A,B,C,D,E,rows,env,make,error};
+}
+
+test('stored 0.2.1 errors become exact retry keys; an empty or damaged explicit set cannot fall back to them',()=>{
+    const {make,col,A,B,C,error}=retryFixture(), b=make();
+    const old={restoredOnly:true,failed:4,errors:[error(A),error(B),error(A),error('../bad')]};
+    const record=b.completed['1/'+col.key]={lastResult:old};
+    assert.deepEqual(b.retryableFailures(col),{keys:[A,B],restoredOnly:true});
+    b.retryableFailures(col).keys.push(C);
+    assert.deepEqual(b.retryableFailures(col).keys,[A,B]);
+    assert.equal(b.retryableFailures({...col,libraryID:2}),null);
+    assert.equal(b.retryableFailures({...col,deleted:true}),null);
+    record.lastResult.restoredOnly='false';
+    assert.equal(b.retryableFailures(col),null);
+    record.lastResult.restoredOnly=true;
+    for(const invalid of [null,{},[],[{key:A,restoredOnly:'false'}], [{key:'../a.pdf',restoredOnly:false}]]) {
+        record.pendingFailures=invalid;
+        assert.equal(b.retryableFailures(col),null);
+    }
+});
+
+test('targeted retries preserve skipped, untouched and interrupted keys, discard only proven resolutions, and refresh errors',async()=>{
+    const {make,col,A,B,C,D,E,error}=retryFixture();
+    const b=make(); await b.init();
+    await b.finish(col,{errors:[A,B,C,D].map(k=>error(k))},{restoredOnly:true});
+    const selected=b.retryableFailures(col);
+    assert.deepEqual(selected,{keys:[A,B,C,D],restoredOnly:true});
+    await b.start(col);
+    await b.finish(col,{archived:1,skipped:1,needsAuthorization:true,errors:[error(C,'login required')],
+        resolvedKeys:[A,E]}, {retryKeys:selected.keys,restoredOnly:true});
+    assert.deepEqual(b.retryableFailures(col),{keys:[B,C,D],restoredOnly:true});
+    assert.equal(b.latestResult(col).failed,1);
+    assert.deepEqual(b.latestResult(col).remainingFailures.map(row=>row.key),[B,D]);
+    b.latestResult(col).remainingFailures[0].key='INVALID0';
+    const restarted=make(); await restarted.init();
+    assert.deepEqual(restarted.retryableFailures(col),{keys:[B,C,D],restoredOnly:true});
+    // Some keys may be outside an older queued snapshot. Out-of-scope evidence
+    // or errors for unrelated keys cannot discard or add queued work.
+    await restarted.finish(col,{resolvedKeys:[B,D],errors:[error(C,'new reason'),error(E)]},{retryKeys:[B,C],restoredOnly:true});
+    assert.deepEqual(restarted.retryableFailures(col).keys,[C,D]);
+    await restarted.finish(col,null,{retryKeys:[C,D],restoredOnly:true,error:Error('cannot check collection')});
+    assert.equal(restarted.latestResult(col).fatalMessage,'cannot check collection');
+    assert.deepEqual(restarted.latestResult(col).remainingFailures.map(e=>[e.key,e.message]),[[C,'new reason'],[D,'service declined']]);
+    await restarted.finish(col,{cancelled:true,errors:[]},{retryKeys:[C,D],restoredOnly:true});
+    assert.deepEqual(restarted.retryableFailures(col).keys,[C,D]);
+    // Core can prove a file archived/already archived or that it left the subtree.
+    await restarted.finish(col,{resolvedKeys:[C,D],errors:[error(C,'failed before removal')]},{retryKeys:[C,D],restoredOnly:true});
+    assert.equal(restarted.latestResult(col).errors[0].message,'failed before removal');
+    assert.equal(restarted.retryableFailures(col),null);
+    const final=make(); await final.init(); assert.equal(final.retryableFailures(col),null);
+    await b.close(); await restarted.close(); await final.close();
+});
+
+test('full and restored-only failures retain separate selection scopes and background discoveries never enter the retry set',async()=>{
+    const {make,col,A,B,C,D,error}=retryFixture();
+    const b=make(); await b.init();
+    await b.finish(col,{errors:[error(A),error(B)]},{restoredOnly:false});
+    await b.finish(col,{errors:[error(B),error(C)]},{restoredOnly:true});
+    assert.deepEqual(b.retryableFailures(col),{keys:[B,C],restoredOnly:true});
+    assert.deepEqual(b.retryableFailures(col,false),{keys:[A,B],restoredOnly:false});
+    assert.equal(b.retryableFailures(col,'false'),null);
+    await b.finish(col,{errors:[],resolvedKeys:[B,C]},{restoredOnly:true,retryKeys:[B,C]});
+    assert.deepEqual(b.retryableFailures(col),{keys:[A],restoredOnly:false});
+    await b.finish(col,{errors:[error(D)],resolvedKeys:[A]},{restoredOnly:false});
+    assert.deepEqual(b.retryableFailures(col),{keys:[D],restoredOnly:false});
+    assert.ok(!b.completed['1/'+col.key].knownLocal?.length);
+    await b.close();
+});
+
+test('recover an exact evidenced legacy result once, retain the historical list, omit departed members, and preserve the old record on write failure',async()=>{
+    const {make,col,A,B,C,D,rows,error,env}=retryFixture();
+    const b=make(); await b.init();
+    const key='1/'+col.key;
+    const old=b.completed[key]={failed:3,shared:5,skipped:2,interrupted:false,knownLocal:['keep']};
+    const receipt={libraryID:1,collectionKey:col.key,failed:3,shared:5,skipped:2,restoredOnly:false,
+        finishedAt:Date.now()-1000,errors:[A,B,C].map(k=>error(k))};
+    assert.equal(b.retryableFailures(col),null);
+    for(const patch of [{libraryID:2},{collectionKey:'OTHER001'},{shared:88},{skipped:0},{failed:2},
+        {restoredOnly:undefined},{finishedAt:Date.now()+100_000},{errors:[error(A),error(A),error(C)]},
+        {errors:[error(A),error('../fake'),error(C)]},{errors:[error(A),error(B)]}]) {
+        await assert.rejects(b.recoverLegacyFailures(col,{...receipt,...patch}),/不符/);
+        assert.equal(b.completed[key],old);
+    }
+    b.setWaiting([col]); await assert.rejects(b.recoverLegacyFailures(col,receipt),/等待/); b.setWaiting([]);
+    rows.splice(rows.findIndex(row=>row.akey===B),1);
+    const save=env.IOUtils.writeJSON;
+    env.IOUtils.writeJSON=()=>{throw Error('disk unavailable');};
+    await assert.rejects(b.recoverLegacyFailures(col,receipt),/disk unavailable/);
+    assert.equal(b.completed[key],old);
+    env.IOUtils.writeJSON=save;
+    assert.deepEqual(await b.recoverLegacyFailures(col,receipt),{keys:[A,C],restoredOnly:false});
+    assert.deepEqual(b.latestResult(col).errors.map(a=>a.key),[A,B,C]);
+    assert.deepEqual(b.completed[key].knownLocal,['keep']);
+    assert.equal(b.retryableFailures(col).keys.includes(D),false);
+    await assert.rejects(b.recoverLegacyFailures(col,receipt),/不符/);
+    const reboot=make(); await reboot.init();
+    assert.deepEqual(reboot.retryableFailures(col),{keys:[A,C],restoredOnly:false});
+    await b.close(); await reboot.close();
+});
+
+test('malformed historical details keep the view readable without granting a retry',()=>{
+    const {make,col,A}=retryFixture(), b=make();
+    b.completed['1/'+col.key]={failed:3,lastResult:{errors:'partial JSON',restoredOnly:true,
+        remainingFailures:[{key:A,message:'stale'}]}};
+    assert.deepEqual(b.latestResult(col).errors,[]);
+    assert.equal(b.latestResult(col).remainingFailures,undefined);
+    assert.equal(b.retryableFailures(col),null);
+    b.completed['1/'+col.key].lastResult='bad';
+    assert.equal(b.latestResult(col).legacy,true);
+    assert.equal(b.retryableFailures(col),null);
+});
+
+test('collection details distinguish the current retry, earlier unresolved failures and a subsequent fatal run',async()=>{
+    require('./addon/progress.js');
+    class Element {
+        constructor(tag) { this.tag=tag; this.children=[]; this.style={}; }
+        append(...nodes){ this.children.push(...nodes); }
+        appendChild(node){ this.append(node); }
+        replaceChildren(...nodes){ this.children=nodes; }
+        addEventListener(){} setAttribute(){} showModal(){this.isConnected=true;}
+        text(){ return [this.textContent,...this.children.map(node=>node.text())].filter(Boolean).join(' '); }
+    }
+    const makeDoc=()=>({documentElement:new Element('html'),getElementById:()=>null,
+        createElementNS:(_ns,tag)=>new Element(tag),createDocumentFragment:()=>new Element('fragment')});
+    const {make,col,A,B,C,error}=retryFixture(), b=make();
+    await b.init();
+    await b.finish(col,{errors:[error(A,'old A'),error(B,'old B'),error(C,'old C')]},{restoredOnly:true});
+    const core={collectionDetails:async()=>({files:[]})};
+    async function viewText() {
+        const doc=makeDoc(); await showBaiduArchiveDetails({document:doc},core,col,b);
+        return doc.documentElement.text();
+    }
+    assert.match(await viewText(),/最近一次再次归档.+查看失败原因（3）/);
+    await b.finish(col,{errors:[error(B,'<b>current failure</b>')],resolvedKeys:[C]},
+        {retryKeys:[A,B,C],restoredOnly:true});
+    assert.equal(b.latestResult(col).retryOnly,true);
+    let text=await viewText();
+    assert.match(text,/最近一次重试 · 已取回附件/);
+    assert.match(text,/本次重试失败（1）.+KEYBBB02.+<b>current failure<\/b>/);
+    assert.match(text,/仍待重试 · 先前的失败原因（1）.+KEYAAA01.+old A/);
+    assert.doesNotMatch(text,/old B|old C|KEYCCC03/);
+    await b.finish(col,null,{retryKeys:[A,B],restoredOnly:true,error:Error('停止读取')});
+    text=await viewText();
+    assert.match(text,/最近一次重试 · 已取回附件（已中断）/);
+    assert.match(text,/停止读取.+仍待重试 · 先前的失败原因（2）/);
+    assert.doesNotMatch(text,/本次重试失败/);
+    await b.close();
+});

@@ -187,23 +187,31 @@ globalThis.showBaiduArchiveDetails = async function(win, core, collection, badge
     const counters = [['已归档',result.archived],['原已仅云端',result.alreadyArchived],
       ['共用保留',result.shared],['跳过',result.skipped],['失败',result.failed]];
     const counts = counters.filter(([,count]) => Number.isFinite(count)).map(([label,count]) => label+' '+count);
-    const kind = result.restoredOnly ? '最近一次再次归档' : '最近一次归档';
+    const kind = result.retryOnly
+      ? (result.restoredOnly ? '最近一次重试 · 已取回附件' : '最近一次重试 · 归档失败的附件')
+      : (result.restoredOnly ? '最近一次再次归档' : '最近一次归档');
     recent.replaceChildren(element('strong',kind + (result.interrupted ? '（已中断）' : '') + when));
     if (!result.fatalMessage && counts.length) recent.appendChild(element('p',counts.join(' · ')));
     if (result.fatalMessage) recent.appendChild(element('p',result.fatalMessage));
-    if (result.errors.length) {
+    const appendErrors = (label, failures) => {
       const errors = element('details');
-      errors.appendChild(element('summary','查看失败原因（' + result.errors.length + '）'));
+      errors.appendChild(element('summary',label + '（' + failures.length + '）'));
       const items = element('ul');
       items.style.cssText = 'max-height:20vh;overflow:auto;overflow-wrap:anywhere;';
-      for (const failure of result.errors) {
+      for (const failure of failures) {
         const label = [failure.fileName,failure.key].filter(Boolean).join(' · ');
         items.appendChild(element('li',[label,failure.message].filter(Boolean).join(' — ')));
       }
       errors.appendChild(items);
       recent.appendChild(errors);
+    };
+    if (result.errors.length) {
+      appendErrors(result.retryOnly ? '本次重试失败' : '查看失败原因', result.errors);
     } else if (result.legacy && result.failed) {
       recent.appendChild(element('p','此轮使用旧版插件，记录中只有失败数量。'));
+    }
+    if (result.remainingFailures?.length) {
+      appendErrors('仍待重试 · 先前的失败原因', result.remainingFailures);
     }
   };
   renderResult(badges?.latestResult(collection));

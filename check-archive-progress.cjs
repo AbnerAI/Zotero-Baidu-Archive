@@ -339,3 +339,40 @@ test('upgrade resumes the validated private queue once, preserves order and repo
     assert.deepEqual(calls,[['PAPER001',false],['PAPER002',true]]);
     assert.equal(writes[0].resume.length,1);assert.equal(writes.at(-1).state,'completed');
 });
+
+test('failed-only queue keeps the submitted identifiers, intersects current failures and never widens to the full collection', async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win=testWindow(), confirmations=[], calls=[], finished=[];
+    win.confirm=prompt=>{confirmations.push(prompt);return true;};
+    const gate=Promise.withResolvers();
+    const state=archiveState(async(_collection,_progress,opts)=>{
+        calls.push(opts.retryKeys ? [opts.restoredOnly,...opts.retryKeys] : 'full');
+        return calls.length===1 ? gate.promise : baseReport;
+    });
+    let failures={keys:['PAPER001','PAPER002'],restoredOnly:true};
+    state.badges.retryableFailures=()=>failures;
+    state.badges.finish=(_collection,_report,opts)=>finished.push(opts);
+    const full=archiveFromMenu(state,collection,win);
+    const retry=archiveFromMenu(state,collection,win,{retryOnly:true});
+    assert.notEqual(retry,full);
+    assert.equal(archiveFromMenu(state,collection,win,{retryOnly:true}),retry);
+    assert.match(confirmations[1],/仅重试失败清单中的 2 个附件/);
+    failures={keys:['PAPER002','PAPER003'],restoredOnly:true};
+    gate.resolve(baseReport);
+    await Promise.all([full,retry]);
+    assert.deepEqual(calls,['full',[true,'PAPER002']]);
+    assert.deepEqual(Array.from(finished.at(-1).retryKeys),['PAPER002']);
+});
+
+test('missing history or replaced scope cannot turn a failed-only request into a regular archive',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const win=testWindow(), state=archiveState(()=>assert.fail('empty retry touched the archive'));
+    let failures=null;
+    state.badges.retryableFailures=()=>failures;
+    assert.equal(archiveFromMenu(state,collection,win,{retryOnly:true}),null);
+    failures={keys:['PAPER001'],restoredOnly:true};
+    const job=archiveFromMenu(state,collection,win,{retryOnly:true});
+    failures={keys:['PAPER001'],restoredOnly:false};
+    assert.deepEqual(Array.from((await job).errors),[]);
+    assert.match(state.archiveView.stats.textContent,/没有待重试附件/);
+});

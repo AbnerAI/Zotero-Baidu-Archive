@@ -297,11 +297,11 @@ function selectedCollection(context) {
   return collection.libraryID === Zotero.Libraries.userLibraryID ? collection : null;
 }
 
-function matchingArchive(state, collection, restoredOnly) {
+function matchingArchive(state, collection, restoredOnly, retryOnly = false) {
   if (!collection) return null;
   return [state.currentArchiveJob, ...state.waitingArchives].find(job => job
     && job.collection.libraryID === collection.libraryID && job.collection.key === collection.key
-    && job.restoredOnly === Boolean(restoredOnly));
+    && Boolean(job.retryKeys) === retryOnly && (retryOnly || job.restoredOnly === Boolean(restoredOnly)));
 }
 
 function updateArchiveQueue(state) {
@@ -329,13 +329,16 @@ function resumeArchiveQueue(state) {
 
 function archiveFromMenu(state, collection, win, options = {}) {
   if (!state.enabled || !collection) return null;
-  const existing = matchingArchive(state,collection,options.restoredOnly);
+  const retryOnly = options.retryOnly === true;
+  const existing = matchingArchive(state,collection,options.restoredOnly,retryOnly);
   if (existing) {
     state.archiveView?.show();
     if (state.archiveNeedsLogin) void updateDisplay(() => state.connectionView.show(win,state.archiveSetup));
     return existing.promise;
   }
-  const scope = options.restoredOnly
+  const retry = retryOnly ? state.badges.retryableFailures(collection) : null;
+  if (retryOnly && !retry?.keys.length) return null;
+  const scope = retryOnly ? `仅重试失败清单中的 ${retry.keys.length} 个附件。` : options.restoredOnly
     ? '仅重新归档从云端取回的附件。此后新增的本地 PDF 会保留。'
     : '归档范围包括子分类。';
   const isQueued = Boolean(state.currentArchiveJob || state.archiveNeedsLogin);
@@ -345,9 +348,10 @@ function archiveFromMenu(state, collection, win, options = {}) {
   if (!win.confirm(`将“${collection.name}”${action}？\n\n` + scope + timing
       + '仅在云端副本通过校验后释放本地空间，其他在用分类共用的文件会留在本机。')) return null;
   if (!state.enabled) return null;
-  const queuedDuringConfirmation = matchingArchive(state,collection,options.restoredOnly);
+  const queuedDuringConfirmation = matchingArchive(state,collection,options.restoredOnly,retryOnly);
   if (queuedDuringConfirmation) return queuedDuringConfirmation.promise;
-  const job = {collection, win, restoredOnly:Boolean(options.restoredOnly)};
+  const job = {collection, win, restoredOnly:retryOnly ? retry.restoredOnly : Boolean(options.restoredOnly)};
+  if (retryOnly) job.retryKeys = [...retry.keys];
   job.promise = new Promise((resolve,reject) => {job.resolve = resolve; job.reject = reject;});
   state.waitingArchives.push(job);
   if (state.archiveNeedsLogin) pauseArchivesForLogin(state,win,state.archiveSetup);
@@ -368,7 +372,9 @@ function resumePausedUpgrade(state, win = Zotero.getMainWindow()) {
     if (receipt.version !== 1 || receipt.state !== 'paused') return;
     const jobs = receipt.resume;
     if (!Array.isArray(jobs) || jobs.some(j => !j || j.libraryID !== Zotero.Libraries.userLibraryID
-      || !/^[A-Z0-9]{8}$/.test(j.collectionKey) || typeof j.restoredOnly !== 'boolean')) {
+      || !/^[A-Z0-9]{8}$/.test(j.collectionKey) || typeof j.restoredOnly !== 'boolean'
+      || ('retryKeys' in j && (!Array.isArray(j.retryKeys) || !j.retryKeys.length
+        || new Set(j.retryKeys).size !== j.retryKeys.length || j.retryKeys.some(k => typeof k !== 'string' || !/^[A-Z0-9]{8}$/.test(k)))))) {
       throw new Error('已暂停的分类队列无法验证，已保留记录。');
     }
     const submitted = [];
@@ -376,9 +382,14 @@ function resumePausedUpgrade(state, win = Zotero.getMainWindow()) {
       const collection = await Zotero.Collections.getByLibraryAndKeyAsync(spec.libraryID,spec.collectionKey);
       if (!state.enabled) return;
       if (!collection || collection.deleted) { submitted.push(null); continue; }
-      let job = matchingArchive(state,collection,spec.restoredOnly);
+      const scheduled = [state.currentArchiveJob,...state.waitingArchives];
+      let job = scheduled.find(j => j && j.collection.key === collection.key && j.collection.libraryID === collection.libraryID
+        && j.restoredOnly === spec.restoredOnly && (spec.retryKeys
+          ? j.retryKeys?.length === spec.retryKeys.length && spec.retryKeys.every(key => j.retryKeys.includes(key))
+          : !j.retryKeys));
       if (!job) {
         job = {collection,win,restoredOnly:spec.restoredOnly};
+        if (spec.retryKeys) job.retryKeys = [...spec.retryKeys];
         job.promise = new Promise((resolve,reject) => {job.resolve=resolve;job.reject=reject;});
         state.waitingArchives.push(job);
       }
@@ -425,12 +436,13 @@ async function runArchiveJob(state, job) {
   let collection = job.collection;
   const {restoredOnly} = job;
   const options = {restoredOnly, shouldStop:() => !state.enabled};
+  if (job.retryKeys) options.retryKeys = [...job.retryKeys];
   const win = job.win.closed ? Zotero.getMainWindow() : job.win;
   if (!win) {
     updateArchiveQueue(state);
     return {cancelled:true};
   }
-  const activity = new BaiduTransferView(win, '归档 · ' + collection.name, formatSize, closed => {
+  const activity = new BaiduTransferView(win, (job.retryKeys ? '重试失败附件 · ' : '归档 · ') + collection.name, formatSize, closed => {
     state.archiveCards.delete(closed);
     if (state.archiveView === closed) state.archiveView = null;
   });
@@ -450,6 +462,15 @@ async function runArchiveJob(state, job) {
       finish('归档已停止 · '+collection.name, '此分类的归档已停止。');
       return {cancelled:true};
     }
+    if (job.retryKeys) {
+      const retry = state.badges.retryableFailures(collection, restoredOnly);
+      const pending = new Set(retry?.restoredOnly === restoredOnly ? retry.keys : []);
+      options.retryKeys = job.retryKeys.filter(key => pending.has(key));
+      if (!options.retryKeys.length) {
+        finish('重试已结束 · '+collection.name, '本次选定的范围内没有待重试附件。');
+        return {resolvedKeys:[],errors:[]};
+      }
+    }
     await updateDisplay(() => state.badges.start(collection));
     let released = 0;
     const report = await state.core.archiveCollection(collection, update => {
@@ -467,7 +488,7 @@ async function runArchiveJob(state, job) {
     ];
     if (Number.isFinite(report.observedFreeBytes)) lines.push(`实测可用空间变化 ${formatSize(report.observedFreeBytes)}`);
     if (report.errors.length) {
-      lines.push(`失败 ${report.errors.length} 个。首个错误：${report.errors[0].message}`, '可在分类右键菜单的「查看分类归档明细」中查看错误。');
+      lines.push(`失败 ${report.errors.length} 个。首个错误：${report.errors[0].message}`, '右键分类可查看归档明细，或选择「只重试失败的附件」。');
       for (const failure of report.errors) Zotero.logError(new Error(`${failure.key} ${failure.message}`));
     }
     const headline = report.cancelled ? '归档已停止' : report.errors.length || report.skipped ? '部分归档' : '归档完成';
@@ -568,6 +589,23 @@ async function startup({ id, rootURI }) {
       onCommand(event, context) {
         const task = state.archiveFromMenu(selectedCollection(context), event.target.ownerGlobal, {restoredOnly:true});
         if (task) task.catch(Zotero.logError);
+      }
+    }, {
+      menuType: 'menuitem',
+      onShowing(_event, context) {
+        const collection = selectedCollection(context);
+        const job = matchingArchive(state,collection,false,true);
+        const pending = collection && state.badges.retryableFailures(collection);
+        context.menuElem.id = 'baidu-archive-retry-failed';
+        context.setVisible(Boolean(job || pending?.keys.length));
+        const label = job ? (job === state.currentArchiveJob ? '查看失败附件重试进度…' : '查看失败附件重试队列…')
+          : `只重试失败的附件（${pending?.keys.length || 0}）…`;
+        context.menuElem.setAttribute('label',label);
+        context.setEnabled(true);
+      },
+      onCommand(event, context) {
+        const result = state.archiveFromMenu(selectedCollection(context),event.target.ownerGlobal,{retryOnly:true});
+        if (result) result.catch(Zotero.logError);
       }
     }, {
       menuType: 'menuitem',

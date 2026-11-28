@@ -17,9 +17,9 @@ flowchart TD
 
 ## Install and connect
 
-Version **0.2.1** supports Zotero **10.0.8 through 10.x** on Intel Macs, Apple Silicon Macs, and Windows x64. On Windows, use a **fixed local NTFS drive** for linked attachments. Network shares, junctions and symbolic links are outside the supported Windows storage configuration.
+Version **0.2.2** supports Zotero **10.0.8 through 10.x** on Intel Macs, Apple Silicon Macs, and Windows x64. On Windows, use a **fixed local NTFS drive** for linked attachments. Network shares, junctions and symbolic links are outside the supported Windows storage configuration.
 
-1. Download `zotero-baidu-archive-0.2.1.xpi`. In Zotero, open **Tools → Plugins**, open the gear menu, and choose **Install Plugin From File…**. [Download the latest release](https://github.com/AbnerAI/Zotero-Baidu-Archive/releases/latest)
+1. Download `zotero-baidu-archive-0.2.2.xpi`. In Zotero, open **Tools → Plugins**, open the gear menu, and choose **Install Plugin From File…**. [Download the latest release](https://github.com/AbnerAI/Zotero-Baidu-Archive/releases/latest)
 2. In **Settings → Advanced → Files and Folders**, set the **Linked Attachment Base Directory**. The plugin manages linked PDFs under that directory in **My Library**. Zotero can create linked attachments without ZotFile. If you organize attachments with Attanger, set its destination inside this directory.
 3. Open **Tools → 连接百度网盘** (Connect to Baidu Netdisk). On macOS, follow the official installation instructions for your Zotero architecture, then choose **重新检查** or **选择已安装的 bdpan**. On Windows, choose **从百度下载 Windows 工具**, unzip the download, and use **选择 bdpan.exe**. [Baidu’s official setup instructions](https://github.com/baidu-netdisk/bdpan-storage/blob/68cf5c7ba3246036ca350af96d4123de459c22b3/skills/baidu-drive/SKILL.md#安装)
 4. Choose **打开百度官方授权页**, authorize on Baidu’s site, then return to Zotero and choose **我已完成授权，检查连接**.
@@ -39,6 +39,7 @@ Baidu supplies the **bdpan 3.9.0** executable separately. The XPI contains the p
 | Back up a new paper and keep it locally | Add its linked PDF as usual. Newly added attachments and attachments modified through Zotero enter the backup queue. On the first backup, the plugin downloads the uploaded file and verifies its contents. |
 | Free space for an old collection | Right-click the collection and choose **归档到百度网盘并释放本地空间**. This includes its subcollections. PDFs shared with other active collections stay on your computer. Files already stored only in the archive are skipped. |
 | Archive several collections | Submit each collection from its context menu. The plugin processes them in order and checks current membership and shared files when each job starts. The progress panel shows the active transfer. The result card closes after 10 seconds, including when some files fail. Right-click the collection and choose **查看分类归档明细** to see its latest result and errors. Quitting Zotero clears jobs that are still waiting. |
+| Retry a partial archive | Right-click the collection and choose **只重试失败的附件**. The count is the number of attachments eligible for this retry. The plugin remembers failures across restarts and rechecks membership when the job starts. Older reports that contain only a count cannot identify individual attachments. |
 | Read a paper again | Double-click the original paper or PDF attachment. The plugin downloads and verifies the file before Zotero opens it. |
 | Free space again after reading | Right-click the collection and choose **再次归档已取回的附件**. This archives the PDFs you brought back and leaves newly added local papers in place. |
 
@@ -76,7 +77,7 @@ node --test check-*.cjs
 python3 build.py
 ```
 
-The build writes `dist/zotero-baidu-archive-0.2.1.xpi` and prints its SHA-256. Rebuilding the same source produces an identical XPI.
+The build writes `dist/zotero-baidu-archive-0.2.2.xpi` and prints its SHA-256. Rebuilding the same source produces an identical XPI.
 
 An end-to-end test on Intel macOS with Zotero 10.0.9 moved a mixed collection between two clean profiles and checked the original note text, highlight positions and embedded image bytes. The repository also includes native compatibility jobs for Windows x64 and Apple Silicon. Their results are recorded per commit. [Compatibility workflow](.github/workflows/compatibility.yml)
 
